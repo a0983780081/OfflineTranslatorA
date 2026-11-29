@@ -3,8 +3,7 @@ options:
   bundleIdPrefix: com.engineer
 packages:
   LLM:
-    url: https://github.com/eastriverlee/LLM.swift
-    branch: main
+    path: LLM_pkg
 targets:
   OfflineTranslator:
     type: application
