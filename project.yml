@@ -1,6 +1,10 @@
 name: OfflineTranslator
 options:
   bundleIdPrefix: com.engineer
+packages:
+  LLM:
+    url: https://github.com/eastriverlee/LLM.swift
+    branch: main
 targets:
   OfflineTranslator:
     type: application
@@ -8,12 +12,18 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - Sources
+    dependencies:
+      - package: LLM
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
+        INFOPLIST_KEY_NSCameraUsageDescription: "用於拍攝菜單或外文招牌進行離線 OCR 翻譯"
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "用於選取相簿中的菜單或外文圖片進行離線翻譯"
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "用於錄製語音進行即時離線翻譯"
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "用於將語音離線轉換為文字並翻譯"
         PRODUCT_BUNDLE_IDENTIFIER: com.engineer.offlinetranslator
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "2"
