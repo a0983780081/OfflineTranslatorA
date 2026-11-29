@@ -1,43 +1,46 @@
 name: Build Unsigned iOS IPA
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-15
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Install XcodeGen
-      run: brew install xcodegen
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-    - name: Generate Xcode Project
-      run: xcodegen generate
+      - name: Generate Xcode Project
+        run: xcodegen generate
 
-    - name: Build Xcode Project (No Code Signing)
-      run: |
-        xcodebuild -project OfflineTranslator.xcodeproj \
-          -scheme OfflineTranslator \
-          -configuration Release \
-          -sdk iphoneos \
-          CODE_SIGN_IDENTITY="" \
-          CODE_SIGNING_REQUIRED=NO \
-          CODE_SIGNING_ALLOWED=NO \
-          CONFIGURATION_BUILD_DIR=./build
+      - name: Build Xcode Project (No Code Signing)
+        run: |
+          xcodebuild build \
+            -project OfflineTranslator.xcodeproj \
+            -scheme OfflineTranslator \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
 
-    - name: Package into IPA
-      run: |
-        mkdir -p Payload
-        cp -r ./build/OfflineTranslator.app Payload/
-        zip -r OfflineTranslator.ipa Payload
+      - name: Package into IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/OfflineTranslator.app Payload/
+          zip -r OfflineTranslator.ipa Payload
 
-    - name: Upload IPA Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: OfflineTranslator-IPA
-        path: OfflineTranslator.ipa
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfflineTranslator-IPA
+          path: OfflineTranslator.ipa
