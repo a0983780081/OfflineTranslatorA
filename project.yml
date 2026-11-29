@@ -1,28 +1,25 @@
 name: OfflineTranslator
 options:
   bundleIdPrefix: com.engineer
-packages:
-  LLM:
-    path: LLM_pkg
+  deploymentTarget:
+    iOS: "18.0"
+
 targets:
   OfflineTranslator:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
     sources:
-      - Sources
-    dependencies:
-      - package: LLM
+      - path: Sources
     settings:
       base:
-        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.engineer.offlinetranslator
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
-        INFOPLIST_KEY_NSCameraUsageDescription: "用於拍攝菜單或外文招牌進行離線 OCR 翻譯"
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "用於選取相簿中的菜單或外文圖片進行離線翻譯"
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "用於錄製語音進行即時離線翻譯"
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "用於將語音離線轉換為文字並翻譯"
-        PRODUCT_BUNDLE_IDENTIFIER: com.engineer.offlinetranslator
-        MARKETING_VERSION: "2.0.0"
-        CURRENT_PROJECT_VERSION: "2"
+        INFOPLIST_KEY_NSCameraUsageDescription: "用於拍攝菜單與路標進行離線翻譯"
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "用於選取菜單照片進行離線翻譯"
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "用於將翻譯後的疊字圖片儲存至相簿"
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "用於雙向即時語音翻譯"
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "用於蘋果裝置端離線語音辨識"
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO

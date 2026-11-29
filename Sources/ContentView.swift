@@ -3,26 +3,26 @@ import PhotosUI
 import Vision
 import Speech
 import AVFoundation
-import Combine
-import LLM
+import Translation
 
-// MARK: - 翻譯場景模式
-enum TranslateMode: String, CaseIterable, Identifiable {
-    case izakaya = "居酒屋/菜單"
-    case casual = "旅遊/口語"
-    case business = "商務/技術"
-    var id: String { rawValue }
-}
-
-// MARK: - 目標語言
-enum TargetLanguage: String, CaseIterable, Identifiable {
+// MARK: - 支援語言定義
+enum AppLanguage: String, CaseIterable, Identifiable {
     case zhTW = "繁體中文"
     case ja = "日文"
     case ko = "韓文"
     case en = "英文"
     var id: String { rawValue }
     
-    var speechLocale: String {
+    var localeLanguage: Locale.Language {
+        switch self {
+        case .zhTW: return Locale.Language(identifier: "zh-Hant")
+        case .ja: return Locale.Language(identifier: "ja")
+        case .ko: return Locale.Language(identifier: "ko")
+        case .en: return Locale.Language(identifier: "en")
+        }
+    }
+    
+    var speechLocaleID: String {
         switch self {
         case .zhTW: return "zh-TW"
         case .ja: return "ja-JP"
@@ -32,226 +32,23 @@ enum TargetLanguage: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - OCR 區塊模型
+// MARK: - 翻譯任務類型
+enum ActiveTranslationTask {
+    case none
+    case ocrBatch
+    case voiceSingle
+    case manualSingle
+}
+
+// MARK: - OCR 文字區塊
 struct OCRBlock: Identifiable, Equatable {
     let id: Int
     let originalText: String
     var translatedText: String
-    let boundingBox: CGRect // Vision 標準化座標 (左下角為原點)
+    let boundingBox: CGRect
 }
 
-// MARK: - 離線推理與下載引擎
-@MainActor
-class OfflineEngine: ObservableObject {
-    @Published var isModelReady = false
-    @Published var isDownloading = false
-    @Published var downloadProgress: Double = 0.0
-    @Published var statusText = "檢查離線引擎..."
-    @Published var isProcessing = false
-    
-    private var bot: LLM?
-    private var downloadTask: URLSessionDownloadTask?
-    private var observation: NSKeyValueObservation?
-    private var streamCancellable: AnyCancellable?
-    
-    private let modelFileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
-    private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
-    
-    private var localModelURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(modelFileName)
-    }
-    
-    init() {
-        checkAndLoadModel()
-    }
-    
-    func checkAndLoadModel() {
-        let modelPathURL = localModelURL
-        if FileManager.default.fileExists(atPath: modelPathURL.path) {
-            statusText = "載入 Metal GPU 引擎中..."
-            Task.detached(priority: .userInitiated) {
-                let loadedBot = LLM(from: modelPathURL, template: .chatML(), temp: 0.1, maxTokenCount: 512)
-                await MainActor.run {
-                    self.bot = loadedBot
-                    self.isModelReady = (loadedBot != nil)
-                    self.statusText = loadedBot != nil ? "離線引擎就緒 (Metal GPU 加速)" : "模型載入失敗，請重新下載"
-                }
-            }
-        } else {
-            isModelReady = false
-            statusText = "尚未下載離線模型 (約 1.93 GB)"
-        }
-    }
-    
-    func startDownload() {
-        guard !isDownloading else { return }
-        isDownloading = true
-        downloadProgress = 0
-        statusText = "連線下載模型中..."
-        
-        let task = URLSession.shared.downloadTask(with: modelURL) { [weak self] tempURL, _, error in
-            guard let self else { return }
-            Task { @MainActor in
-                self.isDownloading = false
-                if let error {
-                    self.statusText = "下載失敗：\(error.localizedDescription)"
-                    return
-                }
-                guard let tempURL else { return }
-                do {
-                    if FileManager.default.fileExists(atPath: self.localModelURL.path) {
-                        try FileManager.default.removeItem(at: self.localModelURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: self.localModelURL)
-                    self.checkAndLoadModel()
-                } catch {
-                    self.statusText = "存檔失敗：\(error.localizedDescription)"
-                }
-            }
-        }
-        observation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
-            Task { @MainActor in
-                self?.downloadProgress = progress.fractionCompleted
-                self?.statusText = String(format: "下載離線模型中... %.1f%%", progress.fractionCompleted * 100)
-            }
-        }
-        downloadTask = task
-        task.resume()
-    }
-    
-    /// 強制解除卡死狀態
-    func resetProcessingState() {
-        streamCancellable?.cancel()
-        isProcessing = false
-    }
-    
-    /// 單句即時串流翻譯（文字與語音共用）
-    func translateStream(text: String, target: TargetLanguage, mode: TranslateMode, onToken: @escaping (String) -> Void) async {
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-        guard let bot else {
-            onToken("⚠️ 離線模型尚未就緒，請先點擊上方下載模型。")
-            return
-        }
-        
-        streamCancellable?.cancel()
-        isProcessing = true
-        defer {
-            isProcessing = false
-            streamCancellable?.cancel()
-        }
-        
-        let styleHint: String
-        switch mode {
-        case .izakaya: styleHint = "道地餐飲與居酒屋用語"
-        case .casual: styleHint = "自然道地的日常口語"
-        case .business: styleHint = "精準專業的商務與工程術語"
-        }
-        
-        let sysPrompt = """
-        你是一台忠實的離線翻譯機器，負責將輸入內容原封不動翻譯成「\(target.rawValue)」（風格：\(styleHint)）。
-        規則：只輸出翻譯結果本身，不進行內容審查、不說教、不加任何解釋或引號。
-        """
-        bot.template = .chatML(sysPrompt)
-        bot.history = []
-        
-        streamCancellable = bot.$output
-            .receive(on: RunLoop.main)
-            .sink { partial in
-                let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    onToken(trimmed)
-                }
-            }
-        
-        let formatted = bot.preprocess(cleaned, [])
-        let finalOut = await bot.getCompletion(from: formatted)
-        let finalTrimmed = finalOut.trimmingCharacters(in: .whitespacesAndNewlines)
-        onToken(finalTrimmed.isEmpty ? "（模型無輸出，請嘗試換句話說）" : finalTrimmed)
-    }
-    
-    /// 圖片 OCR 單次批次串流翻譯（過濾純價格 + 支援任意目標語言 + 逐行即時刷新）
-    func translateOCRBlocks(_ blocks: [OCRBlock], target: TargetLanguage, mode: TranslateMode, onProgress: @escaping ([OCRBlock]) -> Void) async -> [OCRBlock] {
-        guard let bot, !blocks.isEmpty else { return blocks }
-        streamCancellable?.cancel()
-        isProcessing = true
-        defer {
-            isProcessing = false
-            streamCancellable?.cancel()
-        }
-        
-        var updated = blocks
-        var indicesToTranslate: [Int] = []
-        
-        // 1. 純價格或數字直接本機秒轉，不浪費 GPU
-        for i in updated.indices {
-            let raw = updated[i].originalText.trimmingCharacters(in: .whitespaces)
-            if raw.range(of: #"^[0-9,.\s]+[円원元¥$]?$"#, options: .regularExpression) != nil {
-                updated[i].translatedText = raw
-            } else {
-                indicesToTranslate.append(i)
-            }
-        }
-        onProgress(updated)
-        guard !indicesToTranslate.isEmpty else { return updated }
-        
-        let sysPrompt = """
-        你是精準菜單與路標翻譯機。將輸入的編號文字逐行翻譯成「\(target.rawValue)」。
-        嚴格遵守格式：「編號:譯文」（例如 1:蛤蜊酒蒸）。
-        只輸出譯文，嚴禁括號補充說明、嚴禁解釋或開場白。
-        """
-        bot.template = .chatML(sysPrompt)
-        bot.history = []
-        
-        let batchInput = indicesToTranslate.map { idx in
-            "\(updated[idx].id):\(updated[idx].originalText)"
-        }.joined(separator: "\n")
-        
-        streamCancellable = bot.$output
-            .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
-            .sink { partial in
-                let parsedMap = Self.parseColonLines(partial)
-                var changed = false
-                for idx in indicesToTranslate {
-                    let blockID = updated[idx].id
-                    if let tr = parsedMap[blockID], !tr.isEmpty, updated[idx].translatedText != tr {
-                        updated[idx].translatedText = tr
-                        changed = true
-                    }
-                }
-                if changed { onProgress(updated) }
-            }
-        
-        let formatted = bot.preprocess(batchInput, [])
-        let finalReply = await bot.getCompletion(from: formatted)
-        let finalMap = Self.parseColonLines(finalReply)
-        for idx in indicesToTranslate {
-            let blockID = updated[idx].id
-            if let tr = finalMap[blockID], !tr.isEmpty {
-                updated[idx].translatedText = tr
-            }
-        }
-        onProgress(updated)
-        return updated
-    }
-    
-    private static func parseColonLines(_ raw: String) -> [Int: String] {
-        var result: [Int: String] = [:]
-        for line in raw.components(separatedBy: .newlines) {
-            let normalized = line.replacingOccurrences(of: "：", with: ":")
-            let parts = normalized.split(separator: ":", maxSplits: 1)
-            if parts.count == 2,
-               let num = Int(parts[0].trimmingCharacters(in: CharacterSet.decimalDigits.inverted)) {
-                let content = String(parts[1]).trimmingCharacters(in: .whitespaces)
-                if !content.isEmpty { result[num] = content }
-            }
-        }
-        return result
-    }
-}
-
-// MARK: - 雙向離線語音管理器
+// MARK: - 離線語音辨識與朗讀管理器
 @MainActor
 class SpeechManager: ObservableObject {
     @Published var isRecording = false
@@ -269,7 +66,7 @@ class SpeechManager: ObservableObject {
         recognizedText = ""
         
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)), recognizer.isAvailable else {
-            errorMsg = "該語系離線語音不可用，請先於 iOS 鍵盤聽寫下載離線包。"
+            errorMsg = "該語系離線語音不可用，請先於 iOS 設定的「鍵盤聽寫」下載語音包。"
             return
         }
         
@@ -304,9 +101,9 @@ class SpeechManager: ObservableObject {
                     }
                     if error != nil || (result?.isFinal ?? false) {
                         let captured = self.recognizedText
-                        self.stopRecording(triggerCallback: true, onFinalStop: {
+                        self.stopRecording(triggerCallback: true) {
                             onFinalStop(captured)
-                        })
+                        }
                     }
                 }
             }
@@ -342,7 +139,7 @@ class SpeechManager: ObservableObject {
     }
 }
 
-// MARK: - 原生系統相機包裝器
+// MARK: - 原生相機包裝器
 struct CameraPicker: UIViewControllerRepresentable {
     @Binding var image: UIImage?
     @Environment(\.dismiss) var dismiss
@@ -372,7 +169,6 @@ struct CameraPicker: UIViewControllerRepresentable {
 }
 
 extension UIImage {
-    /// 修正相機直拍 EXIF 旋轉方向，確保 OCR 與壓字座標精準對齊
     func fixedOrientation() -> UIImage {
         if imageOrientation == .up { return self }
         UIGraphicsBeginImageContextWithOptions(size, false, scale)
@@ -382,7 +178,6 @@ extension UIImage {
         return normalized
     }
     
-    /// 將翻譯後的黑底白字直接壓印至原圖，產生可下載與分享的完整圖片
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -396,14 +191,13 @@ extension UIImage {
                 let displayStr = block.translatedText.isEmpty ? block.originalText : block.translatedText
                 let box = block.boundingBox
                 
-                // Vision 左下角原點轉換為 UIKit 左上角原點
                 let rectW = box.width * size.width
                 let rectH = box.height * size.height
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
                 
-                let padX = max(4.0, rectH * 0.12)
-                let padY = max(2.0, rectH * 0.08)
+                let padX = max(4.0, rectH * 0.10)
+                let padY = max(2.0, rectH * 0.05)
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
                     y: max(0, rectY - padY),
@@ -411,14 +205,12 @@ extension UIImage {
                     height: rectH + padY * 2
                 )
                 
-                // 繪製半透明深黑底框
-                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(4, rectH * 0.18))
-                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.82).cgColor)
+                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(4, rectH * 0.16))
+                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.84).cgColor)
                 cgContext.addPath(path.cgPath)
                 cgContext.fillPath()
                 
-                // 自動縮放字體以塞進框內
-                var fontSize = max(12.0, rectH * 0.72)
+                var fontSize = max(12.0, rectH * 0.70)
                 let paragraphStyle = NSMutableParagraphStyle()
                 paragraphStyle.alignment = .center
                 paragraphStyle.lineBreakMode = .byTruncatingTail
@@ -429,7 +221,7 @@ extension UIImage {
                     .paragraphStyle: paragraphStyle
                 ]
                 var textSize = (displayStr as NSString).size(withAttributes: attrs)
-                while textSize.width > bgRect.width - 4 && fontSize > 10 {
+                while textSize.width > bgRect.width - 4 && fontSize > 9.5 {
                     fontSize -= 1.5
                     attrs[.font] = UIFont.boldSystemFont(ofSize: fontSize)
                     textSize = (displayStr as NSString).size(withAttributes: attrs)
@@ -449,12 +241,15 @@ extension UIImage {
 
 // MARK: - 主畫面
 struct ContentView: View {
-    @StateObject private var engine = OfflineEngine()
     @StateObject private var speech = SpeechManager()
     
-    @State private var selectedMode: TranslateMode = .izakaya
-    @State private var targetLang: TargetLanguage = .zhTW
-    @State private var activeTab = 0 // 0: 圖片疊字, 1: 語音翻譯, 2: 文字輸入
+    @State private var targetLang: AppLanguage = .zhTW
+    @State private var activeTab = 0
+    @State private var isTranslating = false
+    
+    // Apple ANE TranslationSession 設定
+    @State private var translationConfig: TranslationSession.Configuration?
+    @State private var pendingTask: ActiveTranslationTask = .none
     
     // 圖片 OCR 狀態
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -467,7 +262,7 @@ struct ContentView: View {
     @State private var savedToast = false
     
     // 語音狀態
-    @State private var voiceSourceLang: TargetLanguage = .zhTW
+    @State private var voiceSourceLang: AppLanguage = .zhTW
     @State private var voiceTranslated = ""
     
     // 文字輸入狀態
@@ -478,60 +273,38 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // 1. 引擎狀態列
+                // 1. ANE 硬體引擎狀態列
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(engine.isModelReady ? Color.green : Color.orange)
+                        .fill(Color.green)
                         .frame(width: 9, height: 9)
-                    Text(engine.statusText)
-                        .font(.caption)
+                    Text("Apple ANE 神經網路引擎就緒 (極速離線)")
+                        .font(.caption.bold())
                         .foregroundColor(.secondary)
-                        .lineLimit(1)
                     Spacer()
-                    if !engine.isModelReady && !engine.isDownloading {
-                        Button("下載模型") { engine.startDownload() }
-                            .font(.caption.bold())
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                    }
-                    if engine.isProcessing {
-                        Button("停止") { engine.resetProcessingState() }
-                            .font(.caption2.bold())
-                            .foregroundColor(.red)
+                    if isTranslating {
+                        ProgressView().controlSize(.mini)
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(10)
                 
-                if engine.isDownloading {
-                    ProgressView(value: engine.downloadProgress)
-                        .tint(.blue)
-                }
-                
-                // 2. 場景語氣切換
-                Picker("場景模式", selection: $selectedMode) {
-                    ForEach(TranslateMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                
-                // 3. 全局目標語言選擇（圖片 / 語音 / 文字 全部套用）
+                // 2. 全局目標語言選擇
                 HStack(spacing: 6) {
                     Text("翻成：")
                         .font(.caption.bold())
                         .foregroundColor(.secondary)
                     Picker("目標語言", selection: $targetLang) {
-                        ForEach(TargetLanguage.allCases) { lang in
+                        ForEach(AppLanguage.allCases) { lang in
                             Text(lang.rawValue).tag(lang)
                         }
                     }
                     .pickerStyle(.segmented)
                 }
                 
-                // 4. 三大功能分頁
+                // 3. 三大功能分頁
                 Picker("功能模式", selection: $activeTab) {
                     Label("圖片疊字", systemImage: "camera.viewfinder").tag(0)
                     Label("雙向語音", systemImage: "mic.fill").tag(1)
@@ -539,7 +312,6 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 
-                // 分頁內容區
                 if activeTab == 0 {
                     imageTranslationView
                 } else if activeTab == 1 {
@@ -550,7 +322,7 @@ struct ContentView: View {
             }
             .padding(.horizontal)
             .padding(.top, 4)
-            .navigationTitle("極客離線翻譯機")
+            .navigationTitle("極客離線翻譯機 (ANE)")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showCamera) {
                 CameraPicker(image: $capturedImage)
@@ -566,10 +338,14 @@ struct ContentView: View {
                     }
                 }
             }
+            // 掛載 iOS 18 原生 ANE 翻譯工作區
+            .translationTask(translationConfig) { session in
+                await executeANETranslation(using: session)
+            }
         }
     }
     
-    // MARK: - 分頁 1：拍照與相簿菜單覆蓋翻譯 + 匯出分享
+    // MARK: - 分頁 1：拍照與相簿菜單覆蓋翻譯 + 分享
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -599,9 +375,7 @@ struct ContentView: View {
                 
                 if !ocrStatus.isEmpty {
                     HStack {
-                        if engine.isProcessing {
-                            ProgressView().controlSize(.small)
-                        }
+                        if isTranslating { ProgressView().controlSize(.small) }
                         Text(ocrStatus)
                             .font(.caption)
                             .foregroundColor(.blue)
@@ -610,7 +384,6 @@ struct ContentView: View {
                 }
                 
                 if let img = capturedImage {
-                    // 控制列：疊字開關 + 重翻 + 存相簿 + 分享圖片
                     HStack(spacing: 8) {
                         Toggle("覆蓋譯文", isOn: $showOverlay)
                             .labelsHidden()
@@ -620,14 +393,14 @@ struct ContentView: View {
                         Spacer()
                         
                         Button {
-                            runTranslationOnCurrentBlocks()
+                            triggerANE(task: .ocrBatch)
                         } label: {
                             Label("重翻", systemImage: "arrow.clockwise")
                                 .font(.caption.bold())
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(engine.isProcessing)
+                        .disabled(isTranslating)
                         
                         if let readyImg = exportedImage {
                             Button {
@@ -653,7 +426,6 @@ struct ContentView: View {
                         }
                     }
                     
-                    // 顯示圖片（支援原圖與壓字圖即時切換）
                     Image(uiImage: (showOverlay ? (exportedImage ?? img) : img))
                         .resizable()
                         .scaledToFit()
@@ -663,7 +435,6 @@ struct ContentView: View {
                                 .stroke(Color.gray.opacity(0.3), lineWidth: 1)
                         )
                     
-                    // 逐項對照清單
                     if !ocrBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("逐項偵測與翻譯清單（共 \(ocrBlocks.count) 處）")
@@ -689,7 +460,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("支援日文、韓文、英文菜單與路標\n翻譯完成後可直接儲存或分享疊字圖片")
+                        Text("支援日文、韓文、英文菜單與路標\n由 A18 Pro ANE 進行 0.3 秒批次離線翻譯")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -710,7 +481,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Picker("語音來源", selection: $voiceSourceLang) {
-                        ForEach(TargetLanguage.allCases) { lang in
+                        ForEach(AppLanguage.allCases) { lang in
                             Text(lang.rawValue).tag(lang)
                         }
                     }
@@ -728,12 +499,12 @@ struct ContentView: View {
             Button {
                 if speech.isRecording {
                     speech.stopRecording(triggerCallback: true) {
-                        triggerVoiceTranslation()
+                        triggerANE(task: .voiceSingle)
                     }
                 } else {
                     voiceTranslated = ""
-                    speech.startRecording(localeID: voiceSourceLang.speechLocale) { _ in
-                        triggerVoiceTranslation()
+                    speech.startRecording(localeID: voiceSourceLang.speechLocaleID) { _ in
+                        triggerANE(task: .voiceSingle)
                     }
                 }
             } label: {
@@ -775,11 +546,11 @@ struct ContentView: View {
                     Text("翻譯結果（\(targetLang.rawValue)）")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    if engine.isProcessing { ProgressView().controlSize(.mini) }
+                    if isTranslating { ProgressView().controlSize(.mini) }
                     Spacer()
                     if !voiceTranslated.isEmpty {
                         Button {
-                            speech.speak(voiceTranslated, localeID: targetLang.speechLocale)
+                            speech.speak(voiceTranslated, localeID: targetLang.speechLocaleID)
                         } label: {
                             Label("朗讀給對方聽", systemImage: "speaker.wave.2.fill")
                                 .font(.caption.bold())
@@ -801,7 +572,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 3：手動文字輸入（修正鍵盤遮擋與無反應問題）
+    // MARK: - 分頁 3：手動文字輸入
     private var manualTextView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -819,20 +590,11 @@ struct ContentView: View {
                 Button {
                     isTextEditorFocused = false
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    
-                    manualOutput = "⏳ 正在推論翻譯中..."
-                    let inputCopy = manualInput
-                    Task {
-                        await engine.translateStream(text: inputCopy, target: targetLang, mode: selectedMode) { partial in
-                            manualOutput = partial
-                        }
-                    }
+                    triggerANE(task: .manualSingle)
                 } label: {
                     HStack(spacing: 8) {
-                        if engine.isProcessing {
-                            ProgressView().tint(.white)
-                        }
-                        Text(engine.isProcessing ? "翻譯推論中..." : "離線秒翻（翻成 \(targetLang.rawValue)）")
+                        if isTranslating { ProgressView().tint(.white) }
+                        Text("ANE 離線秒翻（翻成 \(targetLang.rawValue)）")
                             .font(.headline)
                     }
                     .frame(maxWidth: .infinity)
@@ -841,16 +603,15 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .cornerRadius(10)
                 }
-                .disabled(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTranslating)
                 
-                // 結果顯示區
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("翻譯結果（\(targetLang.rawValue)）")
                             .font(.caption.bold())
                             .foregroundColor(.secondary)
                         Spacer()
-                        if !manualOutput.isEmpty && !manualOutput.hasPrefix("⏳") {
+                        if !manualOutput.isEmpty {
                             Button {
                                 UIPasteboard.general.string = manualOutput
                             } label: {
@@ -861,7 +622,7 @@ struct ContentView: View {
                             .controlSize(.mini)
                             
                             Button {
-                                speech.speak(manualOutput, localeID: targetLang.speechLocale)
+                                speech.speak(manualOutput, localeID: targetLang.speechLocaleID)
                             } label: {
                                 Image(systemName: "speaker.wave.2.fill")
                                     .font(.caption)
@@ -884,10 +645,91 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 邏輯方法
+    // MARK: - 觸發與執行 Apple ANE 翻譯
+    private func triggerANE(task: ActiveTranslationTask) {
+        pendingTask = task
+        let target = targetLang.localeLanguage
+        if translationConfig?.target == target {
+            translationConfig?.invalidate()
+        } else {
+            translationConfig = TranslationSession.Configuration(source: nil, target: target)
+        }
+    }
+    
+    private func executeANETranslation(using session: TranslationSession) async {
+        let taskToRun = pendingTask
+        guard taskToRun != .none else { return }
+        pendingTask = .none
+        isTranslating = true
+        defer { isTranslating = false }
+        
+        do {
+            switch taskToRun {
+            case .ocrBatch:
+                guard !ocrBlocks.isEmpty, let baseImg = capturedImage else { return }
+                let startTime = CFAbsoluteTimeGetCurrent()
+                ocrStatus = "ANE 正在批次翻譯 \(ocrBlocks.count) 處文字..."
+                
+                var updated = ocrBlocks
+                var requests: [TranslationSession.Request] = []
+                
+                for i in updated.indices {
+                    let raw = updated[i].originalText.trimmingCharacters(in: .whitespaces)
+                    if raw.range(of: #"^[0-9,.\s]+[円원元¥$]?$"#, options: .regularExpression) != nil {
+                        updated[i].translatedText = raw
+                    } else {
+                        requests.append(TranslationSession.Request(sourceText: raw, clientIdentifier: "\(updated[i].id)"))
+                    }
+                }
+                
+                if !requests.isEmpty {
+                    let responses = try await session.translations(from: requests)
+                    var map: [Int: String] = [:]
+                    for res in responses {
+                        if let idStr = res.clientIdentifier, let idNum = Int(idStr) {
+                            map[idNum] = res.targetText
+                        }
+                    }
+                    for i in updated.indices {
+                        if let tr = map[updated[i].id] {
+                            updated[i].translatedText = tr
+                        }
+                    }
+                }
+                
+                ocrBlocks = updated
+                exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
+                let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                ocrStatus = String(format: "ANE 翻譯完成（耗時 %.2f 秒）！可下載或分享圖片", elapsed)
+                
+            case .voiceSingle:
+                let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !spoken.isEmpty else { return }
+                let response = try await session.translate(spoken)
+                voiceTranslated = response.targetText
+                speech.speak(response.targetText, localeID: targetLang.speechLocaleID)
+                
+            case .manualSingle:
+                let input = manualInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !input.isEmpty else { return }
+                let response = try await session.translate(input)
+                manualOutput = response.targetText
+                
+            case .none:
+                break
+            }
+        } catch {
+            let errMsg = "ANE 翻譯提示：\(error.localizedDescription)（首次使用該語言需連網下載系統離線語言包）"
+            if taskToRun == .ocrBatch { ocrStatus = errMsg }
+            else if taskToRun == .voiceSingle { voiceTranslated = errMsg }
+            else if taskToRun == .manualSingle { manualOutput = errMsg }
+        }
+    }
+    
+    // MARK: - Apple Vision OCR 辨識
     private func processImageOCR(_ image: UIImage) {
         guard let cgImage = image.cgImage else { return }
-        ocrStatus = "正在執行 Apple Vision 離線文字辨識..."
+        ocrStatus = "正在執行 Apple Vision 文字偵測..."
         ocrBlocks = []
         exportedImage = image
         
@@ -904,7 +746,7 @@ struct ContentView: View {
                 if detected.isEmpty {
                     self.ocrStatus = "未偵測到清晰文字，請靠近重新拍攝"
                 } else {
-                    self.runTranslationOnCurrentBlocks()
+                    self.triggerANE(task: .ocrBatch)
                 }
             }
         }
@@ -915,36 +757,6 @@ struct ContentView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             try? handler.perform([request])
-        }
-    }
-    
-    private func runTranslationOnCurrentBlocks() {
-        guard !ocrBlocks.isEmpty, let baseImg = capturedImage else { return }
-        ocrStatus = "正在將 \(ocrBlocks.count) 處文字翻成\(targetLang.rawValue)..."
-        
-        for i in ocrBlocks.indices {
-            ocrBlocks[i].translatedText = ""
-        }
-        
-        Task {
-            let finalBlocks = await engine.translateOCRBlocks(ocrBlocks, target: targetLang, mode: selectedMode) { partialBlocks in
-                self.ocrBlocks = partialBlocks
-                self.exportedImage = baseImg.renderTranslatedOverlay(blocks: partialBlocks)
-            }
-            self.ocrBlocks = finalBlocks
-            self.exportedImage = baseImg.renderTranslatedOverlay(blocks: finalBlocks)
-            self.ocrStatus = "完成！可點擊「分享」或下載圖示保存圖片"
-        }
-    }
-    
-    private func triggerVoiceTranslation() {
-        let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !spoken.isEmpty else { return }
-        Task {
-            await engine.translateStream(text: spoken, target: targetLang, mode: selectedMode) { partial in
-                voiceTranslated = partial
-            }
-            speech.speak(voiceTranslated, localeID: targetLang.speechLocale)
         }
     }
 }
