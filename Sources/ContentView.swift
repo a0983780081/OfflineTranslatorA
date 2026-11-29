@@ -67,10 +67,11 @@ class OfflineEngine: ObservableObject {
     }
     
     func checkAndLoadModel() {
-        if FileManager.default.fileExists(atPath: localModelURL.path) {
+        let modelPathURL = localModelURL
+        if FileManager.default.fileExists(atPath: modelPathURL.path) {
             statusText = "載入 Metal GPU 引擎中..."
             Task.detached(priority: .userInitiated) {
-                let loadedBot = LLM(from: self.localModelURL, template: .chatML(), temp: 0.1, maxTokenCount: 512)
+                let loadedBot = LLM(from: modelPathURL, template: .chatML(), temp: 0.1, maxTokenCount: 512)
                 await MainActor.run {
                     self.bot = loadedBot
                     self.isModelReady = (loadedBot != nil)
@@ -134,7 +135,6 @@ class OfflineEngine: ObservableObject {
             return
         }
         
-        // 若前一個任務卡死，自動覆寫重置
         streamCancellable?.cancel()
         isProcessing = true
         defer {
@@ -555,10 +555,10 @@ struct ContentView: View {
             .sheet(isPresented: $showCamera) {
                 CameraPicker(image: $capturedImage)
             }
-            .onChange(of: capturedImage) { newImg in
+            .onChange(of: capturedImage) { _, newImg in
                 if let newImg { processImageOCR(newImg) }
             }
-            .onChange(of: selectedPhotoItem) { newItem in
+            .onChange(of: selectedPhotoItem) { _, newItem in
                 Task {
                     if let data = try? await newItem?.loadTransferable(type: Data.self),
                        let uiImg = UIImage(data: data)?.fixedOrientation() {
@@ -817,11 +817,9 @@ struct ContentView: View {
                     )
                 
                 Button {
-                    // 1. 強制收起鍵盤，避免結果框被遮擋
                     isTextEditorFocused = false
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     
-                    // 2. 立即清空舊結果並顯示啟動提示
                     manualOutput = "⏳ 正在推論翻譯中..."
                     let inputCopy = manualInput
                     Task {
@@ -924,7 +922,6 @@ struct ContentView: View {
         guard !ocrBlocks.isEmpty, let baseImg = capturedImage else { return }
         ocrStatus = "正在將 \(ocrBlocks.count) 處文字翻成\(targetLang.rawValue)..."
         
-        // 先清空舊譯文以便視覺回饋
         for i in ocrBlocks.indices {
             ocrBlocks[i].translatedText = ""
         }
