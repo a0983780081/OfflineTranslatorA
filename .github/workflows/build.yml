@@ -1,0 +1,43 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install XcodeGen
+      run: brew install xcodegen
+
+    - name: Generate Xcode Project
+      run: xcodegen generate
+
+    - name: Build Xcode Project (No Code Signing)
+      run: |
+        xcodebuild -project OfflineTranslator.xcodeproj \
+          -scheme OfflineTranslator \
+          -configuration Release \
+          -sdk iphoneos \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO \
+          CONFIGURATION_BUILD_DIR=./build
+
+    - name: Package into IPA
+      run: |
+        mkdir -p Payload
+        cp -r ./build/OfflineTranslator.app Payload/
+        zip -r OfflineTranslator.ipa Payload
+
+    - name: Upload IPA Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: OfflineTranslator-IPA
+        path: OfflineTranslator.ipa
