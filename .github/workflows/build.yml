@@ -13,14 +13,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Fetch Stable LLM.swift Release
+      - name: Fetch Clean LLM.swift (Pre-Macro)
         run: |
           git clone https://github.com/eastriverlee/LLM.swift.git LLM_pkg
           cd LLM_pkg
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -n "$LATEST_TAG" ]; then
-            echo "Checking out stable tag: $LATEST_TAG"
-            git checkout "$LATEST_TAG"
+          MACRO_COMMIT=$(git log --reverse --format=%H -- Sources/LLMMacros/Generatable.swift | head -n 1)
+          if [ -n "$MACRO_COMMIT" ]; then
+            echo "Checking out commit before LLMMacros: ${MACRO_COMMIT}^"
+            git checkout "${MACRO_COMMIT}^"
           fi
 
       - name: Install XcodeGen
