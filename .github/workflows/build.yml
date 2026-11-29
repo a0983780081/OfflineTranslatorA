@@ -13,6 +13,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Fetch Stable LLM.swift Release
+        run: |
+          git clone https://github.com/eastriverlee/LLM.swift.git LLM_pkg
+          cd LLM_pkg
+          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          if [ -n "$LATEST_TAG" ]; then
+            echo "Checking out stable tag: $LATEST_TAG"
+            git checkout "$LATEST_TAG"
+          fi
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
