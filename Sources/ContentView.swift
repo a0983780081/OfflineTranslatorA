@@ -58,7 +58,7 @@ class OfflineEngine: ObservableObject {
     private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
     
     private var localModelURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(modelFileName)
     }
     
@@ -732,7 +732,7 @@ struct ContentView: View {
                     }
                 } else {
                     voiceTranslated = ""
-                    speech.startRecording(localeID: voiceSourceLang.speechLocale) {
+                    speech.startRecording(localeID: voiceSourceLang.speechLocale) { _ in
                         triggerVoiceTranslation()
                     }
                 }
