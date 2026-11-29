@@ -127,31 +127,36 @@ final class OfflineEngine: ObservableObject {
         isDownloading = true
         downloadProgress = 0
         statusMessage = "正在下載 Qwen2.5-3B (需連網一次)..."
+        let destinationURL = localModelURL
         
         let task = URLSession.shared.downloadTask(with: downloadURL) { [weak self] tempURL, _, error in
-            guard let self else { return }
-            Task { @MainActor in
+            var moveErrorMsg: String? = error?.localizedDescription
+            if moveErrorMsg == nil, let tempURL {
+                do {
+                    if FileManager.default.fileExists(atPath: destinationURL.path) {
+                        try FileManager.default.removeItem(at: destinationURL)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+                } catch {
+                    moveErrorMsg = error.localizedDescription
+                }
+            }
+            
+            Task { @MainActor [weak self] in
+                guard let self else { return }
                 self.isDownloading = false
-                if let error {
-                    self.statusMessage = "下載失敗：\(error.localizedDescription)"
+                if let errMsg = moveErrorMsg {
+                    self.statusMessage = "下載或存檔失敗：\(errMsg)"
                     return
                 }
-                guard let tempURL else { return }
-                do {
-                    if FileManager.default.fileExists(atPath: self.localModelURL.path) {
-                        try FileManager.default.removeItem(at: self.localModelURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: self.localModelURL)
-                    self.checkAndLoadModel()
-                } catch {
-                    self.statusMessage = "存檔失敗：\(error.localizedDescription)"
-                }
+                self.checkAndLoadModel()
             }
         }
         
         observation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
-            Task { @MainActor in
-                self?.downloadProgress = progress.fractionCompleted
+            let fraction = progress.fractionCompleted
+            Task { @MainActor [weak self] in
+                self?.downloadProgress = fraction
             }
         }
         task.resume()
@@ -170,7 +175,6 @@ final class OfflineEngine: ObservableObject {
         let sysPrompt = mode.buildSystemPrompt(targetLang: targetLang, isBatchOCR: false)
         bot.template = .chatML(sysPrompt)
         
-        // 訂閱 LLM 內部的即時輸出串流
         streamCancellable = bot.$output
             .receive(on: RunLoop.main)
             .sink { partial in
@@ -277,7 +281,6 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            // 使用 playAndRecord + defaultToSpeaker，確保錄音結束後 TTS 語音直接從底部大喇叭放出
             try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
@@ -309,15 +312,16 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         
         recognitionTask = recognizer.recognitionTask(with: recognitionRequest) { [weak self] result, error in
-            guard let self else { return }
-            Task { @MainActor in
-                if let result {
-                    self.recognizedText = result.bestTranscription.formattedString
-                    if result.isFinal {
-                        self.stopRecording(triggerCallback: true, onFinished: onFinished)
-                    }
+            let transcript = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let hasError = (error != nil)
+            
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let transcript {
+                    self.recognizedText = transcript
                 }
-                if error != nil && self.isRecording {
+                if (isFinal || hasError) && self.isRecording {
                     self.stopRecording(triggerCallback: true, onFinished: onFinished)
                 }
             }
@@ -334,7 +338,6 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         recognitionTask = nil
         recognitionRequest = nil
         
-        // 切回 playback 模式讓 TTS 音量達到最大清晰度
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         
         let finalStr = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -358,7 +361,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         
         let utterance = AVSpeechUtterance(string: cleaned)
         utterance.voice = AVSpeechSynthesisVoice(language: language.localeIdentifier)
-        utterance.rate = 0.48 // 略微放慢 4% 讓外國店員聽得更清楚
+        utterance.rate = 0.48
         utterance.pitchMultiplier = 1.0
         
         isSpeaking = true
@@ -387,19 +390,16 @@ struct ContentView: View {
     @StateObject private var speech = SpeechManager()
     
     @State private var selectedMode: TranslateMode = .menu
-    @State private var activeTab = 0 // 0: 拍照菜單疊字, 1: 雙向語音對話, 2: 文字輸入
+    @State private var activeTab = 0
     
-    // 語音/文字語言設定
     @State private var spokenLang: AppLanguage = .zhTW
     @State private var targetLang: AppLanguage = .jaJP
     @State private var voiceTranslatedOutput = ""
     
-    // 純文字輸入狀態
     @State private var manualInputText = ""
     @State private var manualTargetLang: AppLanguage = .zhTW
     @State private var manualOutputText = ""
     
-    // 圖片 OCR 狀態
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var sourceImage: UIImage?
     @State private var ocrBlocks: [OCRBlock] = []
@@ -462,7 +462,6 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 頂部模型狀態橫幅
     private var modelStatusBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -493,7 +492,6 @@ struct ContentView: View {
         .cornerRadius(12)
     }
     
-    // MARK: - 分頁 1：拍照/選圖 AR 疊字翻譯
     private var imageTranslationSection: some View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
@@ -591,10 +589,8 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 2：即時雙向語音翻譯 ＋ 語音播放
     private var voiceTranslationSection: some View {
         VStack(spacing: 14) {
-            // 語言方向選擇器 + 一鍵互換
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("我說的語言")
@@ -640,7 +636,6 @@ struct ContentView: View {
                 }
             }
             
-            // 大顆錄音按鈕（按一下開始講，再按一下立刻秒翻）
             Button {
                 speech.toggleRecording(sourceLang: spokenLang) { finalSpoken in
                     Task {
@@ -677,7 +672,6 @@ struct ContentView: View {
                     .foregroundColor(.red)
             }
             
-            // 即時語音辨識原文框（可手動微調重翻）
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("語音辨識原文（\(spokenLang.rawValue)）")
@@ -708,7 +702,6 @@ struct ContentView: View {
                     .cornerRadius(10)
             }
             
-            // 翻譯結果 + 語音播放按鈕
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("翻譯結果（\(targetLang.rawValue)）")
@@ -729,7 +722,6 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                 
-                // 獨立語音播放鍵（按下去直接唸出指定語言）
                 if !voiceTranslatedOutput.isEmpty {
                     Button {
                         speech.speak(voiceTranslatedOutput, language: targetLang)
@@ -752,7 +744,6 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 3：純文字輸入翻譯 ＋ 語音播放
     private var textTranslationSection: some View {
         VStack(spacing: 12) {
             HStack {
@@ -834,7 +825,6 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 圖片處理與 Apple Vision 多語言離線 OCR
     private func handleNewImage(_ rawImage: UIImage) {
         let normalized = rawImage.normalizedUpOrientation()
         sourceImage = normalized
