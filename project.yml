@@ -6,8 +6,7 @@ options:
 
 packages:
   LLM:
-    url: https://github.com/eastriverlee/LLM.swift
-    exact: 1.4.1
+    path: LLM.swift
 
 targets:
   OfflineTranslator:
