@@ -96,7 +96,7 @@ struct CulinaryPostProcessor {
     }
 }
 
-// MARK: - 第二層引擎：離線 Qwen2.5-3B 菜單消化與在地語氣潤飾
+// MARK: - 第二層引擎：離線 Qwen2.5-3B 菜單/酒單消化與在地語氣潤飾
 @MainActor
 class OfflineLLMEngine: ObservableObject {
     @Published var isModelReady = false
@@ -178,38 +178,60 @@ class OfflineLLMEngine: ObservableObject {
     
     func stopGeneration() {
         streamCancellable?.cancel()
+        bot?.stop()
         isGenerating = false
     }
     
-    /// 消化整張菜單或碑文 OCR 原文，轉成台灣人易懂的白話解析
+    /// 消化菜單、酒單或碑文 OCR 原文（自動過濾純價格碎片防止 Prefill 塞車）
     func digestMenu(blocks: [OCRBlock], targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
         guard let bot else {
             onStream("⚠️ 尚未下載 Qwen 3B 深度模型，請點擊上方「下載深度模型」按鈕。")
             return
         }
-        let rawMenuLines = blocks.map { $0.originalText }.joined(separator: "\n")
-        guard !rawMenuLines.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        
+        // 過濾掉獨立的純數字、價格 ($18)、容量 (1oz / 1.5oz) 等噪音碎片，避免 70+ 行塞爆 3B 模型上下文
+        let meaningfulLines = blocks
+            .map { $0.originalText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { line in
+                guard line.count >= 2 else { return false }
+                let isPurePriceOrVol = line.range(
+                    of: #"^[\$¥€₩£]?\s*[0-9]+(\.[0-9]+)?\s*(oz|ml|cl|円|원|元|\*)?$"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+                return !isPurePriceOrVol
+            }
+        
+        // 限制最多前 42 條核心項目，確保 Prefill 在 2 秒內完成並快速吐字
+        let cappedLines = Array(meaningfulLines.prefix(42))
+        let rawMenuLines = cappedLines.joined(separator: "\n")
+        guard !rawMenuLines.isEmpty else {
+            onStream("⚠️ 圖片中未擷取到足夠的文字描述供 AI 解讀。")
+            return
+        }
         
         streamCancellable?.cancel()
         isGenerating = true
+        onStream("🧠 已精簡 \(cappedLines.count) 條重點，正在生成白話解讀...")
+        
         defer {
             isGenerating = false
             streamCancellable?.cancel()
         }
         
         let sysPrompt = """
-        你是一位精通各國料理、歷史文物與在地文化的台灣嚮導。
-        請閱讀這份圖片的 OCR 辨識文字（可能包含直排或斷行文字），自動合併相鄰段落，用自然流暢的「\(targetLang.rawValue)」整理成台灣人一看就懂的白話說明。
+        你是精通各國料理、威士忌烈酒與在地文化的台灣嚮導。
+        請閱讀這份 OCR 文字，用自然流暢的「\(targetLang.rawValue)」整理成台灣人一看就懂的重點指南。
         規則：
-        1. 若是菜單，請條列「• 【台灣道地菜名】價格 — 食材、料理方式與口感白話說明」。
-        2. 若是景點碑文或告示牌，請重組為通順易讀的繁體中文重點故事摘要，消除機翻生硬感。
-        3. 直接輸出結果，不要寫開場白或廢話。
+        1. 若是酒單（如威士忌 Single Barrel 單桶、Proof 酒精度請除以2換算%），條列「• 【酒款/分類】酒精度與風格特色白話說明」。
+        2. 若是菜單，條列「• 【台灣道地菜名】食材、料理方式與口感說明」。
+        3. 若是景點碑文或告示牌，整理為通順的繁體中文重點摘要。
+        4. 直接輸出精簡條列結果，不要寫開場白或廢話。
         """
         bot.template = .chatML(sysPrompt)
         bot.history = []
         
         streamCancellable = bot.$output
-            .throttle(for: .milliseconds(150), scheduler: RunLoop.main, latest: true)
+            .receive(on: RunLoop.main)
             .sink { partial in
                 let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -220,7 +242,7 @@ class OfflineLLMEngine: ObservableObject {
         let formatted = bot.preprocess(rawMenuLines, [])
         let finalReply = await bot.getCompletion(from: formatted)
         let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        onStream(finalTrimmed.isEmpty ? "（模型未回傳內容，請再試一次）" : finalTrimmed)
+        onStream(finalTrimmed.isEmpty ? "（模型未回傳內容，請點右上角「停止」後再試一次）" : finalTrimmed)
     }
     
     /// 將口語或文字重寫為「道地母語者實際會說的自然文法」，自動濾除結巴與口語贅字
@@ -411,8 +433,8 @@ extension UIImage {
         
         guard let colorFilter = CIFilter(name: "CIColorControls") else { return cg }
         colorFilter.setValue(ciImage, forKey: kCIInputImageKey)
-        colorFilter.setValue(1.35, forKey: kCIInputContrastKey)   // 拉高暗部對比
-        colorFilter.setValue(0.05, forKey: kCIInputBrightnessKey) // 微提亮暗處金字/白字
+        colorFilter.setValue(1.35, forKey: kCIInputContrastKey)
+        colorFilter.setValue(0.05, forKey: kCIInputBrightnessKey)
         
         var output = colorFilter.outputImage ?? ciImage
         if let sharpen = CIFilter(name: "CIUnsharpMask") {
@@ -637,7 +659,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 1：ANE 秒翻疊字 + Qwen 菜單/碑文深度消化
+    // MARK: - 分頁 1：ANE 秒翻疊字 + Qwen 菜單/酒單深度消化
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -695,7 +717,7 @@ struct ContentView: View {
                         .disabled(isANETranslating)
                         
                         Button {
-                            aiMenuDigest = "🧠 AI 正在消化食材與內文重點..."
+                            aiMenuDigest = "🧠 正在過濾噪音並啟動 AI 解析..."
                             Task {
                                 await llmEngine.digestMenu(blocks: ocrBlocks, targetLang: targetLang) { streamText in
                                     aiMenuDigest = streamText
@@ -803,7 +825,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("支援夜間銅牌增強辨識、日文直排碑文與菜單翻譯\n點擊「AI 消化解讀」可獲得通順台灣白話摘要")
+                        Text("支援夜間銅牌增強辨識、日文直排碑文與菜單/酒單翻譯\n點擊「AI 消化解讀」可獲得通順台灣白話摘要")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1130,7 +1152,6 @@ struct ContentView: View {
         let request = VNRecognizeTextRequest { request, _ in
             guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
             
-            // 1. 抽出所有文字區塊，並標記是否為直排（高度 > 寬度 * 1.35）
             var rawItems: [(text: String, box: CGRect, isVertical: Bool)] = []
             for obs in observations {
                 if let top = obs.topCandidates(1).first {
@@ -1143,7 +1164,6 @@ struct ContentView: View {
                 }
             }
             
-            // 2. 將緊鄰的日文直排欄位（由右到左）合併為完整文章區塊，避免壓字細長重疊
             let verticalItems = rawItems.filter { $0.isVertical }.sorted { $0.box.maxX > $1.box.maxX }
             let horizontalItems = rawItems.filter { !$0.isVertical }
             
@@ -1154,7 +1174,6 @@ struct ContentView: View {
                     let horizontalGap = prev.box.minX - item.box.maxX
                     let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
                     let minH = min(prev.box.height, item.box.height)
-                    // 若兩直排緊鄰且垂直重疊超過 50%，合併為同一塊碑文段落
                     if horizontalGap < 0.04 && horizontalGap > -0.02 && yOverlap > minH * 0.5 {
                         let unionBox = prev.box.union(item.box)
                         mergedVertical[lastIdx] = (prev.text + item.text, unionBox)
@@ -1191,7 +1210,7 @@ struct ContentView: View {
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["ja-JP", "zh-Hant", "ko-KR", "en-US"]
         request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.003 // 降至 0.3%，專抓遠拍銅牌與細小碑文
+        request.minimumTextHeight = 0.003
         
         DispatchQueue.global(qos: .userInitiated).async {
             let handler = VNImageRequestHandler(cgImage: enhancedCG, options: [:])
