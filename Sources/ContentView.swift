@@ -1,9 +1,13 @@
 import SwiftUI
+import UIKit
+import CoreImage
 import PhotosUI
 import Vision
 import Speech
 import AVFoundation
+import Combine
 import Translation
+import LLM
 
 // MARK: - 支援語言定義
 enum AppLanguage: String, CaseIterable, Identifiable {
@@ -32,8 +36,8 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - 翻譯任務類型
-enum ActiveTranslationTask {
+// MARK: - ANE 任務類型
+enum ActiveANETask {
     case none
     case ocrBatch
     case voiceSingle
@@ -46,6 +50,227 @@ struct OCRBlock: Identifiable, Equatable {
     let originalText: String
     var translatedText: String
     let boundingBox: CGRect
+}
+
+// MARK: - 第一層優化：居酒屋與餐飲機翻黑話修正器
+struct CulinaryPostProcessor {
+    static func polish(_ text: String, original: String, target: AppLanguage) -> String {
+        guard target == .zhTW else { return text }
+        var result = text
+        
+        let replacements: [(String, String)] = [
+            ("生西克瓦薩酸", "鮮榨沖繩香檬沙瓦"),
+            ("西克瓦薩酸", "沖繩香檬沙瓦"),
+            ("西克瓦薩", "沖繩香檬"),
+            ("生葡萄水果酸", "鮮榨葡萄柚沙瓦"),
+            ("葡萄水果酸", "葡萄柚沙瓦"),
+            ("葡萄柚酸", "葡萄柚沙瓦"),
+            ("檸檬酸", "檸檬沙瓦"),
+            ("親雞的三章魚", "山椒烤老母雞"),
+            ("三章魚", "山椒"),
+            ("親雞", "老母雞(有嚼勁)"),
+            ("奶油可樂", "奶油可樂餅"),
+            ("格林科洛克", "奶油可樂餅"),
+            ("科洛克", "可樂餅"),
+            ("蛤蜊的酒熱", "清酒蒸蛤蜊"),
+            ("酒熱", "清酒蒸"),
+            ("明大芝士", "明太子起司"),
+            ("芝士", "起司"),
+            ("相♥生", "契合度"),
+            ("相生", "契合度"),
+            ("軟骨唐揚", "炸雞軟骨"),
+            ("若雞唐揚", "日式炸嫩雞"),
+            ("唐揚", "日式炸雞"),
+            ("刺身盛合", "綜合生魚片"),
+            ("お通し", "餐前小菜(座位費)")
+        ]
+        
+        for (bad, good) in replacements {
+            result = result.replacingOccurrences(of: bad, with: good)
+        }
+        
+        if original.contains("サワー") && result.hasSuffix("酸") {
+            result = String(result.dropLast()) + "沙瓦"
+        }
+        return result
+    }
+}
+
+// MARK: - 第二層引擎：離線 Qwen2.5-3B 菜單消化與在地語氣潤飾
+@MainActor
+class OfflineLLMEngine: ObservableObject {
+    @Published var isModelReady = false
+    @Published var isDownloading = false
+    @Published var downloadProgress: Double = 0.0
+    @Published var statusText = "檢查 Qwen 3B 深度模型..."
+    @Published var isGenerating = false
+    
+    private var bot: LLM?
+    private var downloadTask: URLSessionDownloadTask?
+    private var observation: NSKeyValueObservation?
+    private var streamCancellable: AnyCancellable?
+    
+    private let modelFileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+    private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
+    
+    private var localModelURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(modelFileName)
+    }
+    
+    init() {
+        checkAndLoadModel()
+    }
+    
+    func checkAndLoadModel() {
+        let pathURL = localModelURL
+        if FileManager.default.fileExists(atPath: pathURL.path) {
+            statusText = "載入 Qwen 3B 深度引擎中..."
+            Task.detached(priority: .userInitiated) {
+                let loadedBot = LLM(from: pathURL, template: .chatML(), temp: 0.25, maxTokenCount: 2048)
+                await MainActor.run {
+                    self.bot = loadedBot
+                    self.isModelReady = (loadedBot != nil)
+                    self.statusText = loadedBot != nil ? "ANE + Qwen 3B 雙引擎就緒" : "Qwen 模型載入失敗，請重載"
+                }
+            }
+        } else {
+            isModelReady = false
+            statusText = "ANE 秒翻就緒（可選載 Qwen 3B 深度解讀）"
+        }
+    }
+    
+    func startDownload() {
+        guard !isDownloading else { return }
+        isDownloading = true
+        downloadProgress = 0
+        statusText = "下載 Qwen 3B 模型中 (1.93 GB)..."
+        
+        let task = URLSession.shared.downloadTask(with: modelURL) { [weak self] tempURL, _, error in
+            guard let self else { return }
+            Task { @MainActor in
+                self.isDownloading = false
+                if let error {
+                    self.statusText = "下載失敗：\(error.localizedDescription)"
+                    return
+                }
+                guard let tempURL else { return }
+                do {
+                    if FileManager.default.fileExists(atPath: self.localModelURL.path) {
+                        try FileManager.default.removeItem(at: self.localModelURL)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: self.localModelURL)
+                    self.checkAndLoadModel()
+                } catch {
+                    self.statusText = "存檔失敗：\(error.localizedDescription)"
+                }
+            }
+        }
+        observation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
+            Task { @MainActor in
+                self?.downloadProgress = progress.fractionCompleted
+                self?.statusText = String(format: "下載 Qwen 3B 中... %.1f%%", progress.fractionCompleted * 100)
+            }
+        }
+        downloadTask = task
+        task.resume()
+    }
+    
+    func stopGeneration() {
+        streamCancellable?.cancel()
+        isGenerating = false
+    }
+    
+    /// 消化整張菜單或碑文 OCR 原文，轉成台灣人易懂的白話解析
+    func digestMenu(blocks: [OCRBlock], targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
+        guard let bot else {
+            onStream("⚠️ 尚未下載 Qwen 3B 深度模型，請點擊上方「下載深度模型」按鈕。")
+            return
+        }
+        let rawMenuLines = blocks.map { $0.originalText }.joined(separator: "\n")
+        guard !rawMenuLines.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        
+        streamCancellable?.cancel()
+        isGenerating = true
+        defer {
+            isGenerating = false
+            streamCancellable?.cancel()
+        }
+        
+        let sysPrompt = """
+        你是一位精通各國料理、歷史文物與在地文化的台灣嚮導。
+        請閱讀這份圖片的 OCR 辨識文字（可能包含直排或斷行文字），自動合併相鄰段落，用自然流暢的「\(targetLang.rawValue)」整理成台灣人一看就懂的白話說明。
+        規則：
+        1. 若是菜單，請條列「• 【台灣道地菜名】價格 — 食材、料理方式與口感白話說明」。
+        2. 若是景點碑文或告示牌，請重組為通順易讀的繁體中文重點故事摘要，消除機翻生硬感。
+        3. 直接輸出結果，不要寫開場白或廢話。
+        """
+        bot.template = .chatML(sysPrompt)
+        bot.history = []
+        
+        streamCancellable = bot.$output
+            .throttle(for: .milliseconds(150), scheduler: RunLoop.main, latest: true)
+            .sink { partial in
+                let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    onStream(trimmed)
+                }
+            }
+        
+        let formatted = bot.preprocess(rawMenuLines, [])
+        let finalReply = await bot.getCompletion(from: formatted)
+        let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        onStream(finalTrimmed.isEmpty ? "（模型未回傳內容，請再試一次）" : finalTrimmed)
+    }
+    
+    /// 將口語或文字重寫為「道地母語者實際會說的自然文法」，自動濾除結巴與口語贅字
+    func translateNativeTone(text: String, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async -> String {
+        guard let bot else { return "" }
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        
+        streamCancellable?.cancel()
+        isGenerating = true
+        defer {
+            isGenerating = false
+            streamCancellable?.cancel()
+        }
+        
+        let toneGuide: String
+        switch targetLang {
+        case .ja:
+            toneGuide = "自然道地的日文口語/禮貌形（です・ます體），自動去除中文說話時的「誒、那個、就是」等結巴贅字，用日本人問路或點餐時真正會說的順暢文法表達。"
+        case .ko:
+            toneGuide = "自然道地的韓文日常禮貌語氣（해요體），自動去除結巴贅字，符合韓國當地人實際說話習慣。"
+        case .en:
+            toneGuide = "地道自然的日常美式英語口語，去除中文贅字與直譯腔。"
+        case .zhTW:
+            toneGuide = "自然流暢的台灣繁體中文口語，消除外語直譯的生硬感。"
+        }
+        
+        let sysPrompt = """
+        你是精通多國在地文化的口譯專家。請理解使用者這句話的真正意圖，自動過濾掉說話時的口頭禪與贅字（如「誒、那個、就是」），直接翻譯成「\(targetLang.rawValue)」。
+        語氣要求：\(toneGuide)
+        規則：只輸出最終那句道地的\(targetLang.rawValue)，嚴禁附加任何解釋、拼音、括號或引號。
+        """
+        bot.template = .chatML(sysPrompt)
+        bot.history = []
+        
+        streamCancellable = bot.$output
+            .receive(on: RunLoop.main)
+            .sink { partial in
+                let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { onStream(trimmed) }
+            }
+        
+        let formatted = bot.preprocess(cleaned, [])
+        let finalReply = await bot.getCompletion(from: formatted)
+        let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !finalTrimmed.isEmpty {
+            onStream(finalTrimmed)
+        }
+        return finalTrimmed
+    }
 }
 
 // MARK: - 離線語音辨識與朗讀管理器
@@ -178,6 +403,30 @@ extension UIImage {
         return normalized
     }
     
+    /// 專為夜間銅牌、石碑與遠拍小字設計的 OCR 前處理：拉高局部對比並銳利化字緣
+    func enhancedForOCR() -> CGImage? {
+        guard let cg = self.cgImage else { return nil }
+        let ciImage = CIImage(cgImage: cg)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        
+        guard let colorFilter = CIFilter(name: "CIColorControls") else { return cg }
+        colorFilter.setValue(ciImage, forKey: kCIInputImageKey)
+        colorFilter.setValue(1.35, forKey: kCIInputContrastKey)   // 拉高暗部對比
+        colorFilter.setValue(0.05, forKey: kCIInputBrightnessKey) // 微提亮暗處金字/白字
+        
+        var output = colorFilter.outputImage ?? ciImage
+        if let sharpen = CIFilter(name: "CIUnsharpMask") {
+            sharpen.setValue(output, forKey: kCIInputImageKey)
+            sharpen.setValue(1.5, forKey: kCIInputRadiusKey)
+            sharpen.setValue(0.8, forKey: kCIInputIntensityKey)
+            if let sharpOut = sharpen.outputImage {
+                output = sharpOut
+            }
+        }
+        return context.createCGImage(output, from: output.extent) ?? cg
+    }
+    
+    /// 多行自適應疊字渲染（支援橫排段落與日文直排碑文）
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -196,44 +445,71 @@ extension UIImage {
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
                 
-                let padX = max(4.0, rectH * 0.10)
-                let padY = max(2.0, rectH * 0.05)
+                let padX = max(3.0, min(8.0, rectW * 0.05))
+                let padY: CGFloat = 1.5
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
                     y: max(0, rectY - padY),
-                    width: min(size.width - rectX, rectW + padX * 2),
+                    width: min(size.width - max(0, rectX - padX), rectW + padX * 2),
                     height: rectH + padY * 2
                 )
                 
-                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(4, rectH * 0.16))
-                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.84).cgColor)
+                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(3.0, min(8.0, min(rectW, rectH) * 0.14)))
+                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.86).cgColor)
                 cgContext.addPath(path.cgPath)
                 cgContext.fillPath()
                 
-                var fontSize = max(12.0, rectH * 0.70)
+                let innerW = max(10.0, bgRect.width - 6.0)
+                let innerH = max(10.0, bgRect.height - 4.0)
+                let isMultiLineBox = (rectH > 38.0 && displayStr.count > 10)
+                
                 let paragraphStyle = NSMutableParagraphStyle()
-                paragraphStyle.alignment = .center
-                paragraphStyle.lineBreakMode = .byTruncatingTail
+                paragraphStyle.alignment = isMultiLineBox ? .left : .center
+                paragraphStyle.lineBreakMode = .byWordWrapping
+                paragraphStyle.lineSpacing = isMultiLineBox ? 2.0 : 0.0
+                
+                let charCount = CGFloat(max(1, displayStr.count))
+                var fontSize: CGFloat
+                if isMultiLineBox {
+                    let areaEstimated = sqrt((innerW * innerH) / charCount) * 0.92
+                    fontSize = min(max(10.5, areaEstimated), 30.0)
+                } else {
+                    fontSize = max(11.0, min(rectH * 0.72, 48.0))
+                }
                 
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.boldSystemFont(ofSize: fontSize),
                     .foregroundColor: UIColor.white,
                     .paragraphStyle: paragraphStyle
                 ]
-                var textSize = (displayStr as NSString).size(withAttributes: attrs)
-                while textSize.width > bgRect.width - 4 && fontSize > 9.5 {
-                    fontSize -= 1.5
+                
+                let nsStr = displayStr as NSString
+                var bounding = nsStr.boundingRect(
+                    with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs,
+                    context: nil
+                )
+                
+                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 8.0 {
+                    fontSize -= 1.0
                     attrs[.font] = UIFont.boldSystemFont(ofSize: fontSize)
-                    textSize = (displayStr as NSString).size(withAttributes: attrs)
+                    bounding = nsStr.boundingRect(
+                        with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                        options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: attrs,
+                        context: nil
+                    )
                 }
                 
+                let drawHeight = min(innerH, ceil(bounding.height))
                 let textRect = CGRect(
-                    x: bgRect.origin.x + 2,
-                    y: bgRect.origin.y + (bgRect.height - textSize.height) / 2.0,
-                    width: bgRect.width - 4,
-                    height: textSize.height
+                    x: bgRect.origin.x + 3.0,
+                    y: bgRect.origin.y + max(2.0, (bgRect.height - drawHeight) / 2.0),
+                    width: innerW,
+                    height: drawHeight
                 )
-                (displayStr as NSString).draw(in: textRect, withAttributes: attrs)
+                nsStr.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
             }
         }
     }
@@ -241,17 +517,19 @@ extension UIImage {
 
 // MARK: - 主畫面
 struct ContentView: View {
+    @StateObject private var llmEngine = OfflineLLMEngine()
     @StateObject private var speech = SpeechManager()
     
     @State private var targetLang: AppLanguage = .zhTW
     @State private var activeTab = 0
-    @State private var isTranslating = false
+    @State private var isANETranslating = false
+    @State private var enableNativeTonePolish = true
     
-    // Apple ANE TranslationSession 設定
+    // Apple ANE 設定
     @State private var translationConfig: TranslationSession.Configuration?
-    @State private var pendingTask: ActiveTranslationTask = .none
+    @State private var pendingANETask: ActiveANETask = .none
     
-    // 圖片 OCR 狀態
+    // 圖片 OCR 與 AI 菜單消化狀態
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var capturedImage: UIImage?
     @State private var exportedImage: UIImage?
@@ -260,6 +538,7 @@ struct ContentView: View {
     @State private var showOverlay = true
     @State private var ocrStatus = ""
     @State private var savedToast = false
+    @State private var aiMenuDigest = ""
     
     // 語音狀態
     @State private var voiceSourceLang: AppLanguage = .zhTW
@@ -273,23 +552,37 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // 1. ANE 硬體引擎狀態列
+                // 1. 雙引擎狀態列
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(Color.green)
+                        .fill(llmEngine.isModelReady ? Color.green : Color.blue)
                         .frame(width: 9, height: 9)
-                    Text("Apple ANE 神經網路引擎就緒 (極速離線)")
+                    Text(llmEngine.statusText)
                         .font(.caption.bold())
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
                     Spacer()
-                    if isTranslating {
-                        ProgressView().controlSize(.mini)
+                    if !llmEngine.isModelReady && !llmEngine.isDownloading {
+                        Button("下載深度模型") { llmEngine.startDownload() }
+                            .font(.caption2.bold())
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                    }
+                    if llmEngine.isGenerating {
+                        Button("停止") { llmEngine.stopGeneration() }
+                            .font(.caption2.bold())
+                            .foregroundColor(.red)
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 7)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(10)
+                
+                if llmEngine.isDownloading {
+                    ProgressView(value: llmEngine.downloadProgress)
+                        .tint(.blue)
+                }
                 
                 // 2. 全局目標語言選擇
                 HStack(spacing: 6) {
@@ -306,7 +599,7 @@ struct ContentView: View {
                 
                 // 3. 三大功能分頁
                 Picker("功能模式", selection: $activeTab) {
-                    Label("圖片疊字", systemImage: "camera.viewfinder").tag(0)
+                    Label("圖片菜單", systemImage: "camera.viewfinder").tag(0)
                     Label("雙向語音", systemImage: "mic.fill").tag(1)
                     Label("文字輸入", systemImage: "keyboard").tag(2)
                 }
@@ -322,7 +615,7 @@ struct ContentView: View {
             }
             .padding(.horizontal)
             .padding(.top, 4)
-            .navigationTitle("極客離線翻譯機 (ANE)")
+            .navigationTitle("極客離線翻譯機")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showCamera) {
                 CameraPicker(image: $capturedImage)
@@ -338,14 +631,13 @@ struct ContentView: View {
                     }
                 }
             }
-            // 掛載 iOS 18 原生 ANE 翻譯工作區
             .translationTask(translationConfig) { session in
                 await executeANETranslation(using: session)
             }
         }
     }
     
-    // MARK: - 分頁 1：拍照與相簿菜單覆蓋翻譯 + 分享
+    // MARK: - 分頁 1：ANE 秒翻疊字 + Qwen 菜單/碑文深度消化
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -375,7 +667,7 @@ struct ContentView: View {
                 
                 if !ocrStatus.isEmpty {
                     HStack {
-                        if isTranslating { ProgressView().controlSize(.small) }
+                        if isANETranslating { ProgressView().controlSize(.small) }
                         Text(ocrStatus)
                             .font(.caption)
                             .foregroundColor(.blue)
@@ -384,10 +676,10 @@ struct ContentView: View {
                 }
                 
                 if let img = capturedImage {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Toggle("覆蓋譯文", isOn: $showOverlay)
                             .labelsHidden()
-                        Text("覆蓋譯文")
+                        Text("疊字")
                             .font(.caption.bold())
                         
                         Spacer()
@@ -395,12 +687,28 @@ struct ContentView: View {
                         Button {
                             triggerANE(task: .ocrBatch)
                         } label: {
-                            Label("重翻", systemImage: "arrow.clockwise")
+                            Image(systemName: "arrow.clockwise")
                                 .font(.caption.bold())
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isTranslating)
+                        .disabled(isANETranslating)
+                        
+                        Button {
+                            aiMenuDigest = "🧠 AI 正在消化食材與內文重點..."
+                            Task {
+                                await llmEngine.digestMenu(blocks: ocrBlocks, targetLang: targetLang) { streamText in
+                                    aiMenuDigest = streamText
+                                }
+                            }
+                        } label: {
+                            Label("AI 消化解讀", systemImage: "sparkles")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .controlSize(.small)
+                        .disabled(ocrBlocks.isEmpty || llmEngine.isGenerating)
                         
                         if let readyImg = exportedImage {
                             Button {
@@ -416,12 +724,12 @@ struct ContentView: View {
                             
                             ShareLink(
                                 item: Image(uiImage: readyImg),
-                                preview: SharePreview("翻譯菜單", image: Image(uiImage: readyImg))
+                                preview: SharePreview("翻譯圖片", image: Image(uiImage: readyImg))
                             ) {
-                                Label("分享", systemImage: "square.and.arrow.up")
+                                Image(systemName: "square.and.arrow.up")
                                     .font(.caption.bold())
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
@@ -434,6 +742,41 @@ struct ContentView: View {
                             RoundedRectangle(cornerRadius: 12)
                                 .stroke(Color.gray.opacity(0.3), lineWidth: 1)
                         )
+                    
+                    if !aiMenuDigest.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label("AI 嚮導白話解讀", systemImage: "sparkles")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.purple)
+                                if llmEngine.isGenerating {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Spacer()
+                                Button {
+                                    UIPasteboard.general.string = aiMenuDigest
+                                } label: {
+                                    Label("複製", systemImage: "doc.on.doc")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            
+                            Text(aiMenuDigest)
+                                .font(.subheadline)
+                                .lineSpacing(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .padding(12)
+                        .background(Color.purple.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color.purple.opacity(0.3), lineWidth: 1)
+                        )
+                        .cornerRadius(12)
+                    }
                     
                     if !ocrBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -460,7 +803,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("支援日文、韓文、英文菜單與路標\n由 A18 Pro ANE 進行 0.3 秒批次離線翻譯")
+                        Text("支援夜間銅牌增強辨識、日文直排碑文與菜單翻譯\n點擊「AI 消化解讀」可獲得通順台灣白話摘要")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -472,9 +815,9 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 2：雙向即時語音翻譯
+    // MARK: - 分頁 2：雙向即時語音翻譯（含在地自然語氣潤飾）
     private var voiceTranslationView: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("我說的語言")
@@ -491,9 +834,15 @@ struct ContentView: View {
                     .cornerRadius(8)
                 }
                 Spacer()
-                Text("➔ 翻成 \(targetLang.rawValue)")
-                    .font(.subheadline.bold())
-                    .foregroundColor(.blue)
+                
+                VStack(alignment: .trailing, spacing: 4) {
+                    Toggle("在地自然語氣潤飾", isOn: $enableNativeTonePolish)
+                        .font(.caption.bold())
+                        .tint(.purple)
+                    Text(llmEngine.isModelReady ? "自動去除結巴贅字・重組成母語文法" : "需載入 Qwen 模型以啟用潤飾")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
             }
             
             Button {
@@ -515,7 +864,7 @@ struct ContentView: View {
                         .font(.headline)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
+                .padding(.vertical, 15)
                 .background(speech.isRecording ? Color.red : Color.blue)
                 .foregroundColor(.white)
                 .cornerRadius(14)
@@ -535,7 +884,7 @@ struct ContentView: View {
                     Text(speech.recognizedText.isEmpty ? "按下上方麥克風說話..." : speech.recognizedText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(height: 75)
+                .frame(height: 70)
                 .padding(10)
                 .background(Color(.secondarySystemBackground))
                 .cornerRadius(10)
@@ -546,7 +895,9 @@ struct ContentView: View {
                     Text("翻譯結果（\(targetLang.rawValue)）")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    if isTranslating { ProgressView().controlSize(.mini) }
+                    if isANETranslating || llmEngine.isGenerating {
+                        ProgressView().controlSize(.mini)
+                    }
                     Spacer()
                     if !voiceTranslated.isEmpty {
                         Button {
@@ -587,23 +938,49 @@ struct ContentView: View {
                             .stroke(Color.gray.opacity(0.3), lineWidth: 1)
                     )
                 
-                Button {
-                    isTextEditorFocused = false
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    triggerANE(task: .manualSingle)
-                } label: {
-                    HStack(spacing: 8) {
-                        if isTranslating { ProgressView().tint(.white) }
-                        Text("ANE 離線秒翻（翻成 \(targetLang.rawValue)）")
-                            .font(.headline)
+                HStack(spacing: 10) {
+                    Button {
+                        isTextEditorFocused = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        triggerANE(task: .manualSingle)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isANETranslating { ProgressView().tint(.white) }
+                            Text("ANE 0.2秒直譯")
+                                .font(.subheadline.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray : Color.blue)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray : Color.blue)
-                    .foregroundColor(.white)
-                    .cornerRadius(10)
+                    .disabled(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isANETranslating)
+                    
+                    Button {
+                        isTextEditorFocused = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        manualOutput = "🧠 正在轉換為道地母語者語氣..."
+                        let inputCopy = manualInput
+                        Task {
+                            _ = await llmEngine.translateNativeTone(text: inputCopy, targetLang: targetLang) { streamText in
+                                manualOutput = streamText
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                            Text("在地自然語氣翻譯")
+                                .font(.subheadline.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.gray : Color.purple)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                    }
+                    .disabled(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || llmEngine.isGenerating)
                 }
-                .disabled(manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTranslating)
                 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -611,7 +988,7 @@ struct ContentView: View {
                             .font(.caption.bold())
                             .foregroundColor(.secondary)
                         Spacer()
-                        if !manualOutput.isEmpty {
+                        if !manualOutput.isEmpty && !manualOutput.hasPrefix("🧠") {
                             Button {
                                 UIPasteboard.general.string = manualOutput
                             } label: {
@@ -632,7 +1009,7 @@ struct ContentView: View {
                         }
                     }
                     
-                    Text(manualOutput.isEmpty ? "輸入文字後點擊上方藍色按鈕即可翻譯..." : manualOutput)
+                    Text(manualOutput.isEmpty ? "輸入文字後可選「ANE 直譯」或「在地自然語氣翻譯」..." : manualOutput)
                         .font(.body)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
@@ -645,9 +1022,9 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 觸發與執行 Apple ANE 翻譯
-    private func triggerANE(task: ActiveTranslationTask) {
-        pendingTask = task
+    // MARK: - 觸發與執行 Apple ANE + 語氣潤飾管線
+    private func triggerANE(task: ActiveANETask) {
+        pendingANETask = task
         let target = targetLang.localeLanguage
         if translationConfig?.target == target {
             translationConfig?.invalidate()
@@ -657,18 +1034,18 @@ struct ContentView: View {
     }
     
     private func executeANETranslation(using session: TranslationSession) async {
-        let taskToRun = pendingTask
+        let taskToRun = pendingANETask
         guard taskToRun != .none else { return }
-        pendingTask = .none
-        isTranslating = true
-        defer { isTranslating = false }
+        pendingANETask = .none
+        isANETranslating = true
+        defer { isANETranslating = false }
         
         do {
             switch taskToRun {
             case .ocrBatch:
                 guard !ocrBlocks.isEmpty, let baseImg = capturedImage else { return }
                 let startTime = CFAbsoluteTimeGetCurrent()
-                ocrStatus = "ANE 正在批次翻譯 \(ocrBlocks.count) 處文字..."
+                ocrStatus = "ANE 正在處理 \(ocrBlocks.count) 處文字..."
                 
                 var updated = ocrBlocks
                 var requests: [TranslationSession.Request] = []
@@ -691,8 +1068,12 @@ struct ContentView: View {
                         }
                     }
                     for i in updated.indices {
-                        if let tr = map[updated[i].id] {
-                            updated[i].translatedText = tr
+                        if let rawTr = map[updated[i].id] {
+                            updated[i].translatedText = CulinaryPostProcessor.polish(
+                                rawTr,
+                                original: updated[i].originalText,
+                                target: targetLang
+                            )
                         }
                     }
                 }
@@ -700,62 +1081,120 @@ struct ContentView: View {
                 ocrBlocks = updated
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
                 let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                ocrStatus = String(format: "ANE 翻譯完成（耗時 %.2f 秒）！可下載或分享圖片", elapsed)
+                ocrStatus = String(format: "完成（%.2f 秒）！長段落請點「AI 消化解讀」看通順摘要", elapsed)
                 
             case .voiceSingle:
                 let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !spoken.isEmpty else { return }
+                
                 let response = try await session.translate(spoken)
-                voiceTranslated = response.targetText
-                speech.speak(response.targetText, localeID: targetLang.speechLocaleID)
+                let instantDraft = CulinaryPostProcessor.polish(response.targetText, original: spoken, target: targetLang)
+                voiceTranslated = instantDraft
+                
+                if enableNativeTonePolish && llmEngine.isModelReady {
+                    let nativePolished = await llmEngine.translateNativeTone(text: spoken, targetLang: targetLang) { partial in
+                        voiceTranslated = partial
+                    }
+                    let finalSpeakText = nativePolished.isEmpty ? instantDraft : nativePolished
+                    voiceTranslated = finalSpeakText
+                    speech.speak(finalSpeakText, localeID: targetLang.speechLocaleID)
+                } else {
+                    speech.speak(instantDraft, localeID: targetLang.speechLocaleID)
+                }
                 
             case .manualSingle:
                 let input = manualInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !input.isEmpty else { return }
                 let response = try await session.translate(input)
-                manualOutput = response.targetText
+                manualOutput = CulinaryPostProcessor.polish(response.targetText, original: input, target: targetLang)
                 
             case .none:
                 break
             }
         } catch {
-            let errMsg = "ANE 翻譯提示：\(error.localizedDescription)（首次使用該語言需連網下載系統離線語言包）"
+            let errMsg = "ANE 提示：\(error.localizedDescription)"
             if taskToRun == .ocrBatch { ocrStatus = errMsg }
             else if taskToRun == .voiceSingle { voiceTranslated = errMsg }
             else if taskToRun == .manualSingle { manualOutput = errMsg }
         }
     }
     
-    // MARK: - Apple Vision OCR 辨識
+    // MARK: - Apple Vision OCR 辨識（針對遠拍小字、夜拍銅牌與直排日文優化）
     private func processImageOCR(_ image: UIImage) {
-        guard let cgImage = image.cgImage else { return }
-        ocrStatus = "正在執行 Apple Vision 文字偵測..."
+        guard let enhancedCG = image.enhancedForOCR() else { return }
+        ocrStatus = "正在執行高精度與直排文字偵測..."
         ocrBlocks = []
+        aiMenuDigest = ""
         exportedImage = image
         
         let request = VNRecognizeTextRequest { request, _ in
             guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
-            var detected: [OCRBlock] = []
-            for (idx, obs) in observations.enumerated() {
-                if let top = obs.topCandidates(1).first, !top.string.trimmingCharacters(in: .whitespaces).isEmpty {
-                    detected.append(OCRBlock(id: idx + 1, originalText: top.string, translatedText: "", boundingBox: obs.boundingBox))
+            
+            // 1. 抽出所有文字區塊，並標記是否為直排（高度 > 寬度 * 1.35）
+            var rawItems: [(text: String, box: CGRect, isVertical: Bool)] = []
+            for obs in observations {
+                if let top = obs.topCandidates(1).first {
+                    let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !str.isEmpty {
+                        let box = obs.boundingBox
+                        let isVert = box.height > box.width * 1.35 && str.count >= 4
+                        rawItems.append((str, box, isVert))
+                    }
                 }
             }
+            
+            // 2. 將緊鄰的日文直排欄位（由右到左）合併為完整文章區塊，避免壓字細長重疊
+            let verticalItems = rawItems.filter { $0.isVertical }.sorted { $0.box.maxX > $1.box.maxX }
+            let horizontalItems = rawItems.filter { !$0.isVertical }
+            
+            var mergedVertical: [(text: String, box: CGRect)] = []
+            for item in verticalItems {
+                if let lastIdx = mergedVertical.indices.last {
+                    let prev = mergedVertical[lastIdx]
+                    let horizontalGap = prev.box.minX - item.box.maxX
+                    let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
+                    let minH = min(prev.box.height, item.box.height)
+                    // 若兩直排緊鄰且垂直重疊超過 50%，合併為同一塊碑文段落
+                    if horizontalGap < 0.04 && horizontalGap > -0.02 && yOverlap > minH * 0.5 {
+                        let unionBox = prev.box.union(item.box)
+                        mergedVertical[lastIdx] = (prev.text + item.text, unionBox)
+                        continue
+                    }
+                }
+                mergedVertical.append((item.text, item.box))
+            }
+            
+            var detected: [OCRBlock] = []
+            var counter = 1
+            for h in horizontalItems {
+                detected.append(OCRBlock(id: counter, originalText: h.text, translatedText: "", boundingBox: h.box))
+                counter += 1
+            }
+            for v in mergedVertical {
+                detected.append(OCRBlock(id: counter, originalText: v.text, translatedText: "", boundingBox: v.box))
+                counter += 1
+            }
+            
             Task { @MainActor in
                 self.ocrBlocks = detected
                 if detected.isEmpty {
-                    self.ocrStatus = "未偵測到清晰文字，請靠近重新拍攝"
+                    self.ocrStatus = "未偵測到清晰文字，建議拉近焦距拍攝"
                 } else {
                     self.triggerANE(task: .ocrBatch)
                 }
             }
         }
+        
+        if #available(iOS 16.0, *) {
+            request.revision = VNRecognizeTextRequestRevision3
+        }
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["ja-JP", "ko-KR", "en-US", "zh-Hant"]
+        request.recognitionLanguages = ["ja-JP", "zh-Hant", "ko-KR", "en-US"]
         request.usesLanguageCorrection = true
+        request.minimumTextHeight = 0.003 // 降至 0.3%，專抓遠拍銅牌與細小碑文
         
         DispatchQueue.global(qos: .userInitiated).async {
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            let handler = VNImageRequestHandler(cgImage: enhancedCG, options: [:])
             try? handler.perform([request])
         }
     }
