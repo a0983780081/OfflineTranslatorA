@@ -6,7 +6,7 @@ options:
 
 packages:
   LLM:
-    path: LLM.swift
+    path: LLM_pkg
 
 targets:
   OfflineTranslator:
