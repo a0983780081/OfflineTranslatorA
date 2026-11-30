@@ -4,12 +4,19 @@ options:
   deploymentTarget:
     iOS: "18.0"
 
+packages:
+  LLM:
+    url: https://github.com/eastriverlee/LLM.swift
+    exact: 1.4.1
+
 targets:
   OfflineTranslator:
     type: application
     platform: iOS
     sources:
       - path: Sources
+    dependencies:
+      - package: LLM
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.engineer.offlinetranslator
@@ -17,6 +24,8 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         INFOPLIST_KEY_NSCameraUsageDescription: "用於拍攝菜單與路標進行離線翻譯"
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "用於選取菜單照片進行離線翻譯"
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "用於將翻譯後的疊字圖片儲存至相簿"
