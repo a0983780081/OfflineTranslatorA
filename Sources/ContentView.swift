@@ -96,7 +96,7 @@ struct CulinaryPostProcessor {
     }
 }
 
-// MARK: - 第二層引擎：離線 Qwen2.5-3B 菜單/酒單消化與在地語氣潤飾
+// MARK: - 第二層引擎：離線 Qwen2.5-3B 單點即問解析與在地語氣潤飾
 @MainActor
 class OfflineLLMEngine: ObservableObject {
     @Published var isModelReady = false
@@ -136,7 +136,7 @@ class OfflineLLMEngine: ObservableObject {
             }
         } else {
             isModelReady = false
-            statusText = "ANE 秒翻就緒（可選載 Qwen 3B 深度解讀）"
+            statusText = "ANE 秒翻就緒（可選載 Qwen 3B 單點解說）"
         }
     }
     
@@ -182,50 +182,28 @@ class OfflineLLMEngine: ObservableObject {
         isGenerating = false
     }
     
-    /// 消化菜單、酒單或碑文 OCR 原文（自動過濾純價格碎片防止 Prefill 塞車）
-    func digestMenu(blocks: [OCRBlock], targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
+    /// 單點即問：只針對使用者點擊的單一項目（10～30 tokens）進行極速白話解析（1.5～3 秒內完成）
+    func explainSingleBlock(_ block: OCRBlock, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
         guard let bot else {
-            onStream("⚠️ 尚未下載 Qwen 3B 深度模型，請點擊上方「下載深度模型」按鈕。")
-            return
-        }
-        
-        // 過濾掉獨立的純數字、價格 ($18)、容量 (1oz / 1.5oz) 等噪音碎片，避免 70+ 行塞爆 3B 模型上下文
-        let meaningfulLines = blocks
-            .map { $0.originalText.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { line in
-                guard line.count >= 2 else { return false }
-                let isPurePriceOrVol = line.range(
-                    of: #"^[\$¥€₩£]?\s*[0-9]+(\.[0-9]+)?\s*(oz|ml|cl|円|원|元|\*)?$"#,
-                    options: [.regularExpression, .caseInsensitive]
-                ) != nil
-                return !isPurePriceOrVol
-            }
-        
-        // 限制最多前 42 條核心項目，確保 Prefill 在 2 秒內完成並快速吐字
-        let cappedLines = Array(meaningfulLines.prefix(42))
-        let rawMenuLines = cappedLines.joined(separator: "\n")
-        guard !rawMenuLines.isEmpty else {
-            onStream("⚠️ 圖片中未擷取到足夠的文字描述供 AI 解讀。")
+            onStream("⚠️ 尚未下載 Qwen 3B 模型，請點擊上方「下載深度模型」。")
             return
         }
         
         streamCancellable?.cancel()
+        bot.stop()
         isGenerating = true
-        onStream("🧠 已精簡 \(cappedLines.count) 條重點，正在生成白話解讀...")
-        
         defer {
             isGenerating = false
             streamCancellable?.cancel()
         }
         
         let sysPrompt = """
-        你是精通各國料理、威士忌烈酒與在地文化的台灣嚮導。
-        請閱讀這份 OCR 文字，用自然流暢的「\(targetLang.rawValue)」整理成台灣人一看就懂的重點指南。
-        規則：
-        1. 若是酒單（如威士忌 Single Barrel 單桶、Proof 酒精度請除以2換算%），條列「• 【酒款/分類】酒精度與風格特色白話說明」。
-        2. 若是菜單，條列「• 【台灣道地菜名】食材、料理方式與口感說明」。
-        3. 若是景點碑文或告示牌，整理為通順的繁體中文重點摘要。
-        4. 直接輸出精簡條列結果，不要寫開場白或廢話。
+        你是精通各國料理、威士忌烈酒與歷史文化的台灣專家。
+        請針對使用者點選的「單一項目」用流暢的「\(targetLang.rawValue)」做精簡白話解說（嚴格控制在 80 字以內）：
+        • 若是菜名：說明主要食材、料理手法與口感。
+        • 若是酒款：說明酒廠/酒款風格，若有標示 Proof 請除以 2 換算成酒精濃度 %。
+        • 若是碑文或告示：翻成自然通順的台灣中文並補充一句背景重點。
+        直接輸出重點，不要寫開場白。
         """
         bot.template = .chatML(sysPrompt)
         bot.history = []
@@ -239,10 +217,13 @@ class OfflineLLMEngine: ObservableObject {
                 }
             }
         
-        let formatted = bot.preprocess(rawMenuLines, [])
+        let query = "原文：\(block.originalText)\n機翻參考：\(block.translatedText)"
+        let formatted = bot.preprocess(query, [])
         let finalReply = await bot.getCompletion(from: formatted)
         let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        onStream(finalTrimmed.isEmpty ? "（模型未回傳內容，請點右上角「停止」後再試一次）" : finalTrimmed)
+        if !finalTrimmed.isEmpty {
+            onStream(finalTrimmed)
+        }
     }
     
     /// 將口語或文字重寫為「道地母語者實際會說的自然文法」，自動濾除結巴與口語贅字
@@ -252,6 +233,7 @@ class OfflineLLMEngine: ObservableObject {
         guard !cleaned.isEmpty else { return "" }
         
         streamCancellable?.cancel()
+        bot.stop()
         isGenerating = true
         defer {
             isGenerating = false
@@ -425,7 +407,19 @@ extension UIImage {
         return normalized
     }
     
-    /// 專為夜間銅牌、石碑與遠拍小字設計的 OCR 前處理：拉高局部對比並銳利化字緣
+    /// 旋轉 180 度（專治平放桌面導致上下倒拍的菜單）
+    func rotated180() -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            ctx.cgContext.translateBy(x: size.width, y: size.height)
+            ctx.cgContext.rotate(by: .pi)
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+    
+    /// 溫和型 OCR 前處理：適度拉高暗部對比與銳利度，避免過度曝光洗白淺灰價格字體
     func enhancedForOCR() -> CGImage? {
         guard let cg = self.cgImage else { return nil }
         let ciImage = CIImage(cgImage: cg)
@@ -433,14 +427,14 @@ extension UIImage {
         
         guard let colorFilter = CIFilter(name: "CIColorControls") else { return cg }
         colorFilter.setValue(ciImage, forKey: kCIInputImageKey)
-        colorFilter.setValue(1.35, forKey: kCIInputContrastKey)
-        colorFilter.setValue(0.05, forKey: kCIInputBrightnessKey)
+        colorFilter.setValue(1.15, forKey: kCIInputContrastKey)
+        colorFilter.setValue(0.02, forKey: kCIInputBrightnessKey)
         
         var output = colorFilter.outputImage ?? ciImage
         if let sharpen = CIFilter(name: "CIUnsharpMask") {
             sharpen.setValue(output, forKey: kCIInputImageKey)
-            sharpen.setValue(1.5, forKey: kCIInputRadiusKey)
-            sharpen.setValue(0.8, forKey: kCIInputIntensityKey)
+            sharpen.setValue(1.2, forKey: kCIInputRadiusKey)
+            sharpen.setValue(0.5, forKey: kCIInputIntensityKey)
             if let sharpOut = sharpen.outputImage {
                 output = sharpOut
             }
@@ -448,7 +442,7 @@ extension UIImage {
         return context.createCGImage(output, from: output.extent) ?? cg
     }
     
-    /// 多行自適應疊字渲染（支援橫排段落與日文直排碑文）
+    /// 高解析度自適應疊字渲染：解除 30px 死上限，依據真實畫布像素面積放大撐滿黑框
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -467,8 +461,8 @@ extension UIImage {
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
                 
-                let padX = max(3.0, min(8.0, rectW * 0.05))
-                let padY: CGFloat = 1.5
+                let padX = max(2.0, min(6.0, rectW * 0.03))
+                let padY: CGFloat = 0.0
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
                     y: max(0, rectY - padY),
@@ -476,27 +470,28 @@ extension UIImage {
                     height: rectH + padY * 2
                 )
                 
-                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(3.0, min(8.0, min(rectW, rectH) * 0.14)))
-                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.86).cgColor)
+                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(2.0, min(8.0, min(rectW, rectH) * 0.12)))
+                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.88).cgColor)
                 cgContext.addPath(path.cgPath)
                 cgContext.fillPath()
                 
                 let innerW = max(10.0, bgRect.width - 6.0)
-                let innerH = max(10.0, bgRect.height - 4.0)
-                let isMultiLineBox = (rectH > 38.0 && displayStr.count > 10)
+                let innerH = max(10.0, bgRect.height - 2.0)
+                let isMultiLineBox = (rectH > size.height * 0.025 && displayStr.count > 12)
                 
                 let paragraphStyle = NSMutableParagraphStyle()
                 paragraphStyle.alignment = isMultiLineBox ? .left : .center
                 paragraphStyle.lineBreakMode = .byWordWrapping
-                paragraphStyle.lineSpacing = isMultiLineBox ? 2.0 : 0.0
+                paragraphStyle.lineSpacing = isMultiLineBox ? max(2.0, size.height * 0.002) : 0.0
                 
                 let charCount = CGFloat(max(1, displayStr.count))
+                let maxAllowedFont = max(48.0, size.height * 0.045)
                 var fontSize: CGFloat
                 if isMultiLineBox {
-                    let areaEstimated = sqrt((innerW * innerH) / charCount) * 0.92
-                    fontSize = min(max(10.5, areaEstimated), 30.0)
+                    let areaEstimated = sqrt((innerW * innerH) / charCount) * 0.90
+                    fontSize = min(max(14.0, areaEstimated), maxAllowedFont)
                 } else {
-                    fontSize = max(11.0, min(rectH * 0.72, 48.0))
+                    fontSize = max(12.0, min(rectH * 0.80, maxAllowedFont))
                 }
                 
                 var attrs: [NSAttributedString.Key: Any] = [
@@ -513,8 +508,8 @@ extension UIImage {
                     context: nil
                 )
                 
-                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 8.0 {
-                    fontSize -= 1.0
+                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 10.0 {
+                    fontSize -= max(1.0, fontSize * 0.06)
                     attrs[.font] = UIFont.boldSystemFont(ofSize: fontSize)
                     bounding = nsStr.boundingRect(
                         with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
@@ -527,7 +522,7 @@ extension UIImage {
                 let drawHeight = min(innerH, ceil(bounding.height))
                 let textRect = CGRect(
                     x: bgRect.origin.x + 3.0,
-                    y: bgRect.origin.y + max(2.0, (bgRect.height - drawHeight) / 2.0),
+                    y: bgRect.origin.y + max(1.0, (bgRect.height - drawHeight) / 2.0),
                     width: innerW,
                     height: drawHeight
                 )
@@ -551,7 +546,7 @@ struct ContentView: View {
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var pendingANETask: ActiveANETask = .none
     
-    // 圖片 OCR 與 AI 菜單消化狀態
+    // 圖片 OCR 與單點即問狀態
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var capturedImage: UIImage?
     @State private var exportedImage: UIImage?
@@ -560,7 +555,9 @@ struct ContentView: View {
     @State private var showOverlay = true
     @State private var ocrStatus = ""
     @State private var savedToast = false
-    @State private var aiMenuDigest = ""
+    @State private var skipNextImageChange = false
+    @State private var selectedBlockID: Int?
+    @State private var blockExplanations: [Int: String] = [:]
     
     // 語音狀態
     @State private var voiceSourceLang: AppLanguage = .zhTW
@@ -643,7 +640,11 @@ struct ContentView: View {
                 CameraPicker(image: $capturedImage)
             }
             .onChange(of: capturedImage) { _, newImg in
-                if let newImg { processImageOCR(newImg) }
+                if skipNextImageChange {
+                    skipNextImageChange = false
+                    return
+                }
+                if let newImg { processImageOCR(newImg, allowRotateRetry: true) }
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 Task {
@@ -659,7 +660,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 1：ANE 秒翻疊字 + Qwen 菜單/酒單深度消化
+    // MARK: - 分頁 1：ANE 秒翻疊字 + 單點即問 AI 解說
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -698,13 +699,25 @@ struct ContentView: View {
                 }
                 
                 if let img = capturedImage {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Toggle("覆蓋譯文", isOn: $showOverlay)
                             .labelsHidden()
                         Text("疊字")
                             .font(.caption.bold())
                         
                         Spacer()
+                        
+                        Button {
+                            let flipped = img.rotated180()
+                            skipNextImageChange = true
+                            capturedImage = flipped
+                            processImageOCR(flipped, allowRotateRetry: false)
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         
                         Button {
                             triggerANE(task: .ocrBatch)
@@ -715,22 +728,6 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(isANETranslating)
-                        
-                        Button {
-                            aiMenuDigest = "🧠 正在過濾噪音並啟動 AI 解析..."
-                            Task {
-                                await llmEngine.digestMenu(blocks: ocrBlocks, targetLang: targetLang) { streamText in
-                                    aiMenuDigest = streamText
-                                }
-                            }
-                        } label: {
-                            Label("AI 消化解讀", systemImage: "sparkles")
-                                .font(.caption.bold())
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.purple)
-                        .controlSize(.small)
-                        .disabled(ocrBlocks.isEmpty || llmEngine.isGenerating)
                         
                         if let readyImg = exportedImage {
                             Button {
@@ -765,58 +762,66 @@ struct ContentView: View {
                                 .stroke(Color.gray.opacity(0.3), lineWidth: 1)
                         )
                     
-                    if !aiMenuDigest.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Label("AI 嚮導白話解讀", systemImage: "sparkles")
-                                    .font(.subheadline.bold())
-                                    .foregroundColor(.purple)
-                                if llmEngine.isGenerating {
-                                    ProgressView().controlSize(.mini)
-                                }
-                                Spacer()
-                                Button {
-                                    UIPasteboard.general.string = aiMenuDigest
-                                } label: {
-                                    Label("複製", systemImage: "doc.on.doc")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                            
-                            Text(aiMenuDigest)
-                                .font(.subheadline)
-                                .lineSpacing(4)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .padding(12)
-                        .background(Color.purple.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(Color.purple.opacity(0.3), lineWidth: 1)
-                        )
-                        .cornerRadius(12)
-                    }
-                    
                     if !ocrBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("逐項偵測與翻譯清單（共 \(ocrBlocks.count) 處）")
-                                .font(.subheadline.bold())
+                            HStack {
+                                Text("逐項偵測清單（共 \(ocrBlocks.count) 處）")
+                                    .font(.subheadline.bold())
+                                Spacer()
+                                Text("點擊任一項即問 AI")
+                                    .font(.caption2)
+                                    .foregroundColor(.purple)
+                            }
+                            
                             ForEach(ocrBlocks) { block in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("[\(block.id)] \(block.originalText)")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                    Text(block.translatedText.isEmpty ? "（翻譯中...）" : block.translatedText)
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(block.translatedText.isEmpty ? .gray : .primary)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text("[\(block.id)] \(block.originalText)")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Text(block.translatedText.isEmpty ? "（翻譯中...）" : block.translatedText)
+                                                .font(.subheadline.bold())
+                                                .foregroundColor(block.translatedText.isEmpty ? .gray : .primary)
+                                        }
+                                        Spacer()
+                                        Button {
+                                            askAIForBlock(block)
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                if selectedBlockID == block.id && llmEngine.isGenerating {
+                                                    ProgressView().controlSize(.mini)
+                                                } else {
+                                                    Image(systemName: "sparkles")
+                                                }
+                                                Text("AI 解說")
+                                            }
+                                            .font(.caption2.bold())
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.purple)
+                                        .controlSize(.mini)
+                                    }
+                                    
+                                    if let explanation = blockExplanations[block.id] {
+                                        Text(explanation)
+                                            .font(.footnote)
+                                            .lineSpacing(3)
+                                            .padding(9)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(Color.purple.opacity(0.1))
+                                            .cornerRadius(8)
+                                            .textSelection(.enabled)
+                                    }
                                 }
-                                .padding(9)
+                                .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(Color(.secondarySystemBackground))
-                                .cornerRadius(8)
+                                .cornerRadius(9)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    askAIForBlock(block)
+                                }
                             }
                         }
                     }
@@ -825,7 +830,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("支援夜間銅牌增強辨識、日文直排碑文與菜單/酒單翻譯\n點擊「AI 消化解讀」可獲得通順台灣白話摘要")
+                        Text("ANE 0.5 秒全圖秒翻疊字・支援倒拍自動轉正\n點擊下方任一菜名或酒款，Qwen 1.5 秒內給出白話解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -833,6 +838,16 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 56)
                 }
+            }
+        }
+    }
+    
+    private func askAIForBlock(_ block: OCRBlock) {
+        selectedBlockID = block.id
+        blockExplanations[block.id] = "🧠 正在解讀此項..."
+        Task {
+            await llmEngine.explainSingleBlock(block, targetLang: targetLang) { streamText in
+                blockExplanations[block.id] = streamText
             }
         }
     }
@@ -1103,7 +1118,7 @@ struct ContentView: View {
                 ocrBlocks = updated
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
                 let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                ocrStatus = String(format: "完成（%.2f 秒）！長段落請點「AI 消化解讀」看通順摘要", elapsed)
+                ocrStatus = String(format: "完成（%.2f 秒）！點擊下方任一項目可單點 AI 解說", elapsed)
                 
             case .voiceSingle:
                 let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1141,12 +1156,13 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - Apple Vision OCR 辨識（針對遠拍小字、夜拍銅牌與直排日文優化）
-    private func processImageOCR(_ image: UIImage) {
+    // MARK: - Apple Vision OCR 辨識（支援自動轉正倒拍圖片、遠拍小字與直排日文合併）
+    private func processImageOCR(_ image: UIImage, allowRotateRetry: Bool) {
         guard let enhancedCG = image.enhancedForOCR() else { return }
-        ocrStatus = "正在執行高精度與直排文字偵測..."
+        ocrStatus = allowRotateRetry ? "正在執行高精度與直排文字偵測..." : "偵測到倒置畫面，已自動轉正 180° 重新辨識..."
         ocrBlocks = []
-        aiMenuDigest = ""
+        blockExplanations = [:]
+        selectedBlockID = nil
         exportedImage = image
         
         let request = VNRecognizeTextRequest { request, _ in
@@ -1162,6 +1178,16 @@ struct ContentView: View {
                         rawItems.append((str, box, isVert))
                     }
                 }
+            }
+            
+            if rawItems.count < 2 && allowRotateRetry {
+                Task { @MainActor in
+                    let flipped = image.rotated180()
+                    self.skipNextImageChange = true
+                    self.capturedImage = flipped
+                    self.processImageOCR(flipped, allowRotateRetry: false)
+                }
+                return
             }
             
             let verticalItems = rawItems.filter { $0.isVertical }.sorted { $0.box.maxX > $1.box.maxX }
@@ -1197,7 +1223,7 @@ struct ContentView: View {
             Task { @MainActor in
                 self.ocrBlocks = detected
                 if detected.isEmpty {
-                    self.ocrStatus = "未偵測到清晰文字，建議拉近焦距拍攝"
+                    self.ocrStatus = "未偵測到清晰文字，可點上方「↕」手動翻轉或拉近重拍"
                 } else {
                     self.triggerANE(task: .ocrBatch)
                 }
