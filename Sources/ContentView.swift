@@ -184,7 +184,7 @@ class OfflineLLMEngine: ObservableObject {
     
     func explainSingleBlock(_ block: OCRBlock, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
         guard let bot else {
-            onStream("⚠️ 尚未下載 Qwen 3B 模型。")
+            onStream("⚠️ 尚未下載 Qwen 3B 模型，請點右上角按鈕在 Wi-Fi 下載。")
             return
         }
         
@@ -332,7 +332,6 @@ class SpeechManager: ObservableObject {
         }
     }
     
-    /// 自動偵測原文語系並朗讀（精準區分韓文、日文、英文、繁中）
     func speakAutoDetect(_ text: String) {
         let localeID = detectSpeechLocale(for: text)
         speak(text, localeID: localeID)
@@ -426,14 +425,27 @@ extension UIImage {
         return normalized
     }
     
-    func rotated180() -> UIImage {
+    /// 任意角度旋轉（支援 90° 順時針橫轉直與 180° 上下顛倒轉正）
+    func rotated(degrees: CGFloat) -> UIImage {
+        let radians = degrees * .pi / 180.0
+        var newSize = CGRect(origin: .zero, size: size)
+            .applying(CGAffineTransform(rotationAngle: radians))
+            .integral.size
+        newSize.width = max(1, newSize.width)
+        newSize.height = max(1, newSize.height)
+        
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
         return renderer.image { ctx in
-            ctx.cgContext.translateBy(x: size.width, y: size.height)
-            ctx.cgContext.rotate(by: .pi)
-            draw(in: CGRect(origin: .zero, size: size))
+            ctx.cgContext.translateBy(x: newSize.width / 2.0, y: newSize.height / 2.0)
+            ctx.cgContext.rotate(by: radians)
+            draw(in: CGRect(
+                x: -size.width / 2.0,
+                y: -size.height / 2.0,
+                width: size.width,
+                height: size.height
+            ))
         }
     }
     
@@ -654,7 +666,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 1：ANE 秒翻疊字 + 原文發音播放 + 單點即問 AI
+    // MARK: - 分頁 1：ANE 秒翻疊字 + 90°/180° 旋轉 + 原文發音播放 + 單點即問 AI
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -701,8 +713,22 @@ struct ContentView: View {
                         
                         Spacer()
                         
+                        // 順時針旋轉 90°（橫拍/側躺照片轉正專用）
                         Button {
-                            let flipped = img.rotated180()
+                            let rotated = img.rotated(degrees: 90)
+                            skipNextImageChange = true
+                            capturedImage = rotated
+                            processImageOCR(rotated, allowRotateRetry: false)
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        
+                        // 上下翻轉 180°（完全倒拍照片轉正專用）
+                        Button {
+                            let flipped = img.rotated(degrees: 180)
                             skipNextImageChange = true
                             capturedImage = flipped
                             processImageOCR(flipped, allowRotateRetry: false)
@@ -712,16 +738,6 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        
-                        Button {
-                            triggerANE(task: .ocrBatch)
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption.bold())
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isANETranslating)
                         
                         if let readyImg = exportedImage {
                             Button {
@@ -784,7 +800,6 @@ struct ContentView: View {
                                             askAIForBlock(block)
                                         }
                                         
-                                        // 播放該段原文的母語發音
                                         Button {
                                             speech.speakAutoDetect(block.originalText)
                                         } label: {
@@ -795,7 +810,6 @@ struct ContentView: View {
                                         .tint(.blue)
                                         .controlSize(.small)
                                         
-                                        // 單點即問 AI
                                         Button {
                                             askAIForBlock(block)
                                         } label: {
@@ -837,7 +851,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("ANE 0.5 秒全圖秒翻疊字・支援日韓中英自動語系辨識\n每列皆可點擊 🔊 即時聆聽原文母語發音，或點 AI 取得白話解說")
+                        Text("支援 ↻ 90° 旋轉與 ↕ 180° 上下翻轉自動重掃\n每列皆可點擊 🔊 即時聆聽原文母語發音，或點 AI 取得白話解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1166,7 +1180,7 @@ struct ContentView: View {
     // MARK: - Apple Vision OCR 辨識
     private func processImageOCR(_ image: UIImage, allowRotateRetry: Bool) {
         guard let rawCG = image.cgImage else { return }
-        ocrStatus = allowRotateRetry ? "正在執行高精度多語系偵測..." : "偵測到倒置畫面，已自動轉正 180° 重新辨識..."
+        ocrStatus = allowRotateRetry ? "正在執行高精度多語系偵測..." : "已旋轉畫面，正在重新辨識..."
         ocrBlocks = []
         blockExplanations = [:]
         selectedBlockID = nil
@@ -1188,7 +1202,7 @@ struct ContentView: View {
             
             if rawItems.count < 2 && allowRotateRetry {
                 Task { @MainActor in
-                    let flipped = image.rotated180()
+                    let flipped = image.rotated(degrees: 180)
                     self.skipNextImageChange = true
                     self.capturedImage = flipped
                     self.processImageOCR(flipped, allowRotateRetry: false)
@@ -1229,7 +1243,7 @@ struct ContentView: View {
             Task { @MainActor in
                 self.ocrBlocks = detected
                 if detected.isEmpty {
-                    self.ocrStatus = "未偵測到清晰文字，可點上方「↕」手動翻轉或拉近重拍"
+                    self.ocrStatus = "未偵測到清晰文字，可點上方「↻」旋轉 90° 或「↕」翻轉 180°"
                 } else {
                     self.triggerANE(task: .ocrBatch)
                 }
