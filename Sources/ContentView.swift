@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import CoreImage
 import PhotosUI
 import Vision
 import Speech
@@ -96,7 +95,7 @@ struct CulinaryPostProcessor {
     }
 }
 
-// MARK: - 第二層引擎：離線 Qwen2.5-3B 單點即問解析與在地語氣潤飾
+// MARK: - 第二層引擎：離線 Qwen2.5-3B 極速單點解說與在地語氣潤飾
 @MainActor
 class OfflineLLMEngine: ObservableObject {
     @Published var isModelReady = false
@@ -111,7 +110,7 @@ class OfflineLLMEngine: ObservableObject {
     private var streamCancellable: AnyCancellable?
     
     private let modelFileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
-    private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
+    private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
     
     private var localModelURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -125,9 +124,10 @@ class OfflineLLMEngine: ObservableObject {
     func checkAndLoadModel() {
         let pathURL = localModelURL
         if FileManager.default.fileExists(atPath: pathURL.path) {
-            statusText = "載入 Qwen 3B 深度引擎中..."
+            statusText = "載入 Qwen 3B 急速引擎中..."
             Task.detached(priority: .userInitiated) {
-                let loadedBot = LLM(from: pathURL, template: .chatML(), temp: 0.25, maxTokenCount: 2048)
+                // maxTokenCount 設為 512 縮減 KV Cache 開銷，大幅提升推理啟動與吐字速度
+                let loadedBot = LLM(from: pathURL, template: .chatML(), temp: 0.1, maxTokenCount: 512)
                 await MainActor.run {
                     self.bot = loadedBot
                     self.isModelReady = (loadedBot != nil)
@@ -146,7 +146,8 @@ class OfflineLLMEngine: ObservableObject {
         downloadProgress = 0
         statusText = "下載 Qwen 3B 模型中 (1.93 GB)..."
         
-        let task = URLSession.shared.downloadTask(with: modelURL) { [weak self] tempURL, _, error in
+        let url = URL(string: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
+        let task = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, _, error in
             guard let self else { return }
             Task { @MainActor in
                 self.isDownloading = false
@@ -182,10 +183,10 @@ class OfflineLLMEngine: ObservableObject {
         isGenerating = false
     }
     
-    /// 單點即問：只針對使用者點擊的單一項目（10～30 tokens）進行極速白話解析（1.5～3 秒內完成）
+    /// 極簡 Prompt 單點秒解（50字內精準白話）
     func explainSingleBlock(_ block: OCRBlock, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
         guard let bot else {
-            onStream("⚠️ 尚未下載 Qwen 3B 模型，請點擊上方「下載深度模型」。")
+            onStream("⚠️ 尚未下載 Qwen 3B 模型。")
             return
         }
         
@@ -197,14 +198,7 @@ class OfflineLLMEngine: ObservableObject {
             streamCancellable?.cancel()
         }
         
-        let sysPrompt = """
-        你是精通各國料理、威士忌烈酒與歷史文化的台灣專家。
-        請針對使用者點選的「單一項目」用流暢的「\(targetLang.rawValue)」做精簡白話解說（嚴格控制在 80 字以內）：
-        • 若是菜名：說明主要食材、料理手法與口感。
-        • 若是酒款：說明酒廠/酒款風格，若有標示 Proof 請除以 2 換算成酒精濃度 %。
-        • 若是碑文或告示：翻成自然通順的台灣中文並補充一句背景重點。
-        直接輸出重點，不要寫開場白。
-        """
+        let sysPrompt = "用\(targetLang.rawValue)在50字內白話解釋此菜名/酒款(Proof除2為%)/告示，直接講重點無開場白。"
         bot.template = .chatML(sysPrompt)
         bot.history = []
         
@@ -212,21 +206,16 @@ class OfflineLLMEngine: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { partial in
                 let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    onStream(trimmed)
-                }
+                if !trimmed.isEmpty { onStream(trimmed) }
             }
         
-        let query = "原文：\(block.originalText)\n機翻參考：\(block.translatedText)"
-        let formatted = bot.preprocess(query, [])
+        let formatted = bot.preprocess("\(block.originalText) (\(block.translatedText))", [])
         let finalReply = await bot.getCompletion(from: formatted)
         let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !finalTrimmed.isEmpty {
-            onStream(finalTrimmed)
-        }
+        if !finalTrimmed.isEmpty { onStream(finalTrimmed) }
     }
     
-    /// 將口語或文字重寫為「道地母語者實際會說的自然文法」，自動濾除結巴與口語贅字
+    /// 極簡 Prompt 語氣潤飾（減少 Prefill 延遲）
     func translateNativeTone(text: String, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async -> String {
         guard let bot else { return "" }
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,23 +229,7 @@ class OfflineLLMEngine: ObservableObject {
             streamCancellable?.cancel()
         }
         
-        let toneGuide: String
-        switch targetLang {
-        case .ja:
-            toneGuide = "自然道地的日文口語/禮貌形（です・ます體），自動去除中文說話時的「誒、那個、就是」等結巴贅字，用日本人問路或點餐時真正會說的順暢文法表達。"
-        case .ko:
-            toneGuide = "自然道地的韓文日常禮貌語氣（해요體），自動去除結巴贅字，符合韓國當地人實際說話習慣。"
-        case .en:
-            toneGuide = "地道自然的日常美式英語口語，去除中文贅字與直譯腔。"
-        case .zhTW:
-            toneGuide = "自然流暢的台灣繁體中文口語，消除外語直譯的生硬感。"
-        }
-        
-        let sysPrompt = """
-        你是精通多國在地文化的口譯專家。請理解使用者這句話的真正意圖，自動過濾掉說話時的口頭禪與贅字（如「誒、那個、就是」），直接翻譯成「\(targetLang.rawValue)」。
-        語氣要求：\(toneGuide)
-        規則：只輸出最終那句道地的\(targetLang.rawValue)，嚴禁附加任何解釋、拼音、括號或引號。
-        """
+        let sysPrompt = "去除口語贅字，直接翻成自然道地的\(targetLang.rawValue)口語，只輸出譯文，嚴禁解釋或引號。"
         bot.template = .chatML(sysPrompt)
         bot.history = []
         
@@ -270,14 +243,12 @@ class OfflineLLMEngine: ObservableObject {
         let formatted = bot.preprocess(cleaned, [])
         let finalReply = await bot.getCompletion(from: formatted)
         let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !finalTrimmed.isEmpty {
-            onStream(finalTrimmed)
-        }
+        if !finalTrimmed.isEmpty { onStream(finalTrimmed) }
         return finalTrimmed
     }
 }
 
-// MARK: - 離線語音辨識與朗讀管理器
+// MARK: - 離線語音辨識與朗讀管理器（修復播放靜音與 AudioSession 路由衝突）
 @MainActor
 class SpeechManager: ObservableObject {
     @Published var isRecording = false
@@ -291,6 +262,7 @@ class SpeechManager: ObservableObject {
     
     func startRecording(localeID: String, onFinalStop: @escaping (String) -> Void) {
         stopRecording(triggerCallback: false, onFinalStop: nil)
+        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         errorMsg = ""
         recognizedText = ""
         
@@ -301,7 +273,7 @@ class SpeechManager: ObservableObject {
         
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             
             let request = SFSpeechAudioBufferRecognitionRequest()
@@ -353,17 +325,43 @@ class SpeechManager: ObservableObject {
         recognitionRequest = nil
         let wasRecording = isRecording
         isRecording = false
+        
+        // 釋放錄音工作階段並切回外放播放模式，避免鎖死喇叭
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        
         if triggerCallback && wasRecording {
             onFinalStop?()
         }
     }
     
     func speak(_ text: String, localeID: String) {
-        guard !text.isEmpty else { return }
-        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: localeID)
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        
+        // 若正在錄音先強制關閉，確保麥克風不搶占音訊輸出通道
+        if isRecording {
+            stopRecording(triggerCallback: false, onFinalStop: nil)
+        }
+        
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try session.setActive(true)
+        } catch {
+            errorMsg = "音訊輸出啟動失敗：\(error.localizedDescription)"
+        }
+        
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        
+        let utterance = AVSpeechUtterance(string: cleaned)
+        // 優先抓完整語系代碼 (如 ko-KR)，若裝置未下載該語系高音質包則退回雙碼前綴 (ko)
+        let langPrefix = String(localeID.prefix(2))
+        utterance.voice = AVSpeechSynthesisVoice(language: localeID) ?? AVSpeechSynthesisVoice(language: langPrefix)
         utterance.rate = 0.48
+        utterance.volume = 1.0
         synthesizer.speak(utterance)
     }
 }
@@ -407,7 +405,6 @@ extension UIImage {
         return normalized
     }
     
-    /// 旋轉 180 度（專治平放桌面導致上下倒拍的菜單）
     func rotated180() -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -419,30 +416,6 @@ extension UIImage {
         }
     }
     
-    /// 溫和型 OCR 前處理：適度拉高暗部對比與銳利度，避免過度曝光洗白淺灰價格字體
-    func enhancedForOCR() -> CGImage? {
-        guard let cg = self.cgImage else { return nil }
-        let ciImage = CIImage(cgImage: cg)
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        
-        guard let colorFilter = CIFilter(name: "CIColorControls") else { return cg }
-        colorFilter.setValue(ciImage, forKey: kCIInputImageKey)
-        colorFilter.setValue(1.15, forKey: kCIInputContrastKey)
-        colorFilter.setValue(0.02, forKey: kCIInputBrightnessKey)
-        
-        var output = colorFilter.outputImage ?? ciImage
-        if let sharpen = CIFilter(name: "CIUnsharpMask") {
-            sharpen.setValue(output, forKey: kCIInputImageKey)
-            sharpen.setValue(1.2, forKey: kCIInputRadiusKey)
-            sharpen.setValue(0.5, forKey: kCIInputIntensityKey)
-            if let sharpOut = sharpen.outputImage {
-                output = sharpOut
-            }
-        }
-        return context.createCGImage(output, from: output.extent) ?? cg
-    }
-    
-    /// 高解析度自適應疊字渲染：解除 30px 死上限，依據真實畫布像素面積放大撐滿黑框
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -830,7 +803,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("ANE 0.5 秒全圖秒翻疊字・支援倒拍自動轉正\n點擊下方任一菜名或酒款，Qwen 1.5 秒內給出白話解說")
+                        Text("ANE 0.5 秒全圖秒翻疊字・支援日韓中英自動語系辨識\n點擊下方任一菜名或酒款，Qwen 1 秒內給出白話解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1089,7 +1062,7 @@ struct ContentView: View {
                 
                 for i in updated.indices {
                     let raw = updated[i].originalText.trimmingCharacters(in: .whitespaces)
-                    if raw.range(of: #"^[0-9,.\s]+[円원元¥$]?$"#, options: .regularExpression) != nil {
+                    if raw.range(of: #"^[0-9,.\s/]+[円원元¥$]?$"#, options: .regularExpression) != nil {
                         updated[i].translatedText = raw
                     } else {
                         requests.append(TranslationSession.Request(sourceText: raw, clientIdentifier: "\(updated[i].id)"))
@@ -1156,10 +1129,10 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - Apple Vision OCR 辨識（支援自動轉正倒拍圖片、遠拍小字與直排日文合併）
+    // MARK: - Apple Vision OCR 辨識（啟用自動多語系偵測，解決韓文變亂碼與淺底字漏抓）
     private func processImageOCR(_ image: UIImage, allowRotateRetry: Bool) {
-        guard let enhancedCG = image.enhancedForOCR() else { return }
-        ocrStatus = allowRotateRetry ? "正在執行高精度與直排文字偵測..." : "偵測到倒置畫面，已自動轉正 180° 重新辨識..."
+        guard let rawCG = image.cgImage else { return }
+        ocrStatus = allowRotateRetry ? "正在執行高精度多語系偵測..." : "偵測到倒置畫面，已自動轉正 180° 重新辨識..."
         ocrBlocks = []
         blockExplanations = [:]
         selectedBlockID = nil
@@ -1170,14 +1143,14 @@ struct ContentView: View {
             
             var rawItems: [(text: String, box: CGRect, isVertical: Bool)] = []
             for obs in observations {
-                if let top = obs.topCandidates(1).first {
-                    let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !str.isEmpty {
-                        let box = obs.boundingBox
-                        let isVert = box.height > box.width * 1.35 && str.count >= 4
-                        rawItems.append((str, box, isVert))
-                    }
-                }
+                // 提高信心度門檻過濾瓶身反光或背景雜訊誤判
+                guard obs.confidence >= 0.35, let top = obs.topCandidates(1).first else { continue }
+                let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !str.isEmpty else { continue }
+                
+                let box = obs.boundingBox
+                let isVert = box.height > box.width * 1.35 && str.count >= 4
+                rawItems.append((str, box, isVert))
             }
             
             if rawItems.count < 2 && allowRotateRetry {
@@ -1232,14 +1205,15 @@ struct ContentView: View {
         
         if #available(iOS 16.0, *) {
             request.revision = VNRecognizeTextRequestRevision3
+            request.automaticallyDetectsLanguage = true
         }
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["ja-JP", "zh-Hant", "ko-KR", "en-US"]
+        request.recognitionLanguages = ["ko-KR", "ja-JP", "zh-Hant", "en-US"]
         request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.003
+        request.minimumTextHeight = 0.004
         
         DispatchQueue.global(qos: .userInitiated).async {
-            let handler = VNImageRequestHandler(cgImage: enhancedCG, options: [:])
+            let handler = VNImageRequestHandler(cgImage: rawCG, options: [:])
             try? handler.perform([request])
         }
     }
