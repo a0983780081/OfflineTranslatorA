@@ -109,6 +109,7 @@ class OfflineLLMEngine: ObservableObject {
     private var downloadTask: URLSessionDownloadTask?
     private var observation: NSKeyValueObservation?
     private var streamCancellable: AnyCancellable?
+    private var currentGenID = UUID()
     
     private let modelFileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
     
@@ -177,6 +178,7 @@ class OfflineLLMEngine: ObservableObject {
     }
     
     func stopGeneration() {
+        currentGenID = UUID()
         streamCancellable?.cancel()
         bot?.stop()
         isGenerating = false
@@ -188,12 +190,21 @@ class OfflineLLMEngine: ObservableObject {
             return
         }
         
+        let genID = UUID()
+        currentGenID = genID
         streamCancellable?.cancel()
-        bot.stop()
+        if isGenerating {
+            bot.stop()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        guard currentGenID == genID else { return }
+        
         isGenerating = true
         defer {
-            isGenerating = false
-            streamCancellable?.cancel()
+            if currentGenID == genID {
+                isGenerating = false
+                streamCancellable?.cancel()
+            }
         }
         
         let sysPrompt = "用\(targetLang.rawValue)在50字內白話解釋此菜名/酒款(Proof除2為%)/告示，直接講重點無開場白。"
@@ -202,15 +213,26 @@ class OfflineLLMEngine: ObservableObject {
         
         streamCancellable = bot.$output
             .receive(on: RunLoop.main)
-            .sink { partial in
+            .sink { [weak self] partial in
+                guard self?.currentGenID == genID else { return }
                 let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { onStream(trimmed) }
             }
         
-        let formatted = bot.preprocess("\(block.originalText) (\(block.translatedText))", [])
-        let finalReply = await bot.getCompletion(from: formatted)
-        let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !finalTrimmed.isEmpty { onStream(finalTrimmed) }
+        let query = "\(block.originalText) (\(block.translatedText))"
+        var finalReply = await bot.getCompletion(from: bot.preprocess(query, []))
+        var finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        // 若底層剛釋放前一個執行緒導致首次回傳空字串，自動補跑一次防止卡死
+        if finalTrimmed.isEmpty && currentGenID == genID {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard currentGenID == genID else { return }
+            finalReply = await bot.getCompletion(from: bot.preprocess(query, []))
+            finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        
+        guard currentGenID == genID else { return }
+        onStream(finalTrimmed.isEmpty ? "⚠️ 引擎忙碌中，請再點一次右側 AI 按鈕。" : finalTrimmed)
     }
     
     func translateNativeTone(text: String, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async -> String {
@@ -218,12 +240,21 @@ class OfflineLLMEngine: ObservableObject {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }
         
+        let genID = UUID()
+        currentGenID = genID
         streamCancellable?.cancel()
-        bot.stop()
+        if isGenerating {
+            bot.stop()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        guard currentGenID == genID else { return "" }
+        
         isGenerating = true
         defer {
-            isGenerating = false
-            streamCancellable?.cancel()
+            if currentGenID == genID {
+                isGenerating = false
+                streamCancellable?.cancel()
+            }
         }
         
         let sysPrompt = "去除口語贅字，直接翻成自然道地的\(targetLang.rawValue)口語，只輸出譯文，嚴禁解釋或引號。"
@@ -232,15 +263,17 @@ class OfflineLLMEngine: ObservableObject {
         
         streamCancellable = bot.$output
             .receive(on: RunLoop.main)
-            .sink { partial in
+            .sink { [weak self] partial in
+                guard self?.currentGenID == genID else { return }
                 let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { onStream(trimmed) }
             }
         
-        let formatted = bot.preprocess(cleaned, [])
-        let finalReply = await bot.getCompletion(from: formatted)
+        let finalReply = await bot.getCompletion(from: bot.preprocess(cleaned, []))
         let finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !finalTrimmed.isEmpty { onStream(finalTrimmed) }
+        if currentGenID == genID && !finalTrimmed.isEmpty {
+            onStream(finalTrimmed)
+        }
         return finalTrimmed
     }
 }
@@ -778,7 +811,7 @@ struct ContentView: View {
                                 Text("逐項偵測清單（共 \(ocrBlocks.count) 處）")
                                     .font(.subheadline.bold())
                                 Spacer()
-                                Text("點喇叭聽原文・點文字問 AI")
+                                Text("點 🔊 聽原文・點 AI 問解說")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -795,10 +828,6 @@ struct ContentView: View {
                                                 .foregroundColor(block.translatedText.isEmpty ? .gray : .primary)
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            askAIForBlock(block)
-                                        }
                                         
                                         Button {
                                             speech.speakAutoDetect(block.originalText)
