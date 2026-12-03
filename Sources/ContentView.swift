@@ -4,6 +4,7 @@ import PhotosUI
 import Vision
 import Speech
 import AVFoundation
+import NaturalLanguage
 import Combine
 import Translation
 import LLM
@@ -110,7 +111,6 @@ class OfflineLLMEngine: ObservableObject {
     private var streamCancellable: AnyCancellable?
     
     private let modelFileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
-    private let modelURL = URL(string: "https://huggingface.co/Qwen/Qwen2.5-2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf")!
     
     private var localModelURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -126,7 +126,6 @@ class OfflineLLMEngine: ObservableObject {
         if FileManager.default.fileExists(atPath: pathURL.path) {
             statusText = "載入 Qwen 3B 急速引擎中..."
             Task.detached(priority: .userInitiated) {
-                // maxTokenCount 設為 512 縮減 KV Cache 開銷，大幅提升推理啟動與吐字速度
                 let loadedBot = LLM(from: pathURL, template: .chatML(), temp: 0.1, maxTokenCount: 512)
                 await MainActor.run {
                     self.bot = loadedBot
@@ -183,7 +182,6 @@ class OfflineLLMEngine: ObservableObject {
         isGenerating = false
     }
     
-    /// 極簡 Prompt 單點秒解（50字內精準白話）
     func explainSingleBlock(_ block: OCRBlock, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async {
         guard let bot else {
             onStream("⚠️ 尚未下載 Qwen 3B 模型。")
@@ -215,7 +213,6 @@ class OfflineLLMEngine: ObservableObject {
         if !finalTrimmed.isEmpty { onStream(finalTrimmed) }
     }
     
-    /// 極簡 Prompt 語氣潤飾（減少 Prefill 延遲）
     func translateNativeTone(text: String, targetLang: AppLanguage, onStream: @escaping (String) -> Void) async -> String {
         guard let bot else { return "" }
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,12 +245,13 @@ class OfflineLLMEngine: ObservableObject {
     }
 }
 
-// MARK: - 離線語音辨識與朗讀管理器（修復播放靜音與 AudioSession 路由衝突）
+// MARK: - 離線語音辨識與朗讀管理器（支援原文語系自動偵測發音）
 @MainActor
 class SpeechManager: ObservableObject {
     @Published var isRecording = false
     @Published var recognizedText = ""
     @Published var errorMsg = ""
+    @Published var activeSpeakingText = ""
     
     private var audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -326,7 +324,6 @@ class SpeechManager: ObservableObject {
         let wasRecording = isRecording
         isRecording = false
         
-        // 釋放錄音工作階段並切回外放播放模式，避免鎖死喇叭
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
         
@@ -335,11 +332,35 @@ class SpeechManager: ObservableObject {
         }
     }
     
+    /// 自動偵測原文語系並朗讀（精準區分韓文、日文、英文、繁中）
+    func speakAutoDetect(_ text: String) {
+        let localeID = detectSpeechLocale(for: text)
+        speak(text, localeID: localeID)
+    }
+    
+    func detectSpeechLocale(for text: String) -> String {
+        if text.range(of: #"\p{Hangul}"#, options: .regularExpression) != nil {
+            return "ko-KR"
+        }
+        if text.range(of: #"[\p{Hiragana}\p{Katakana}]"#, options: .regularExpression) != nil {
+            return "ja-JP"
+        }
+        if let lang = NLLanguageRecognizer.dominantLanguage(for: text) {
+            switch lang {
+            case .japanese: return "ja-JP"
+            case .korean: return "ko-KR"
+            case .english: return "en-US"
+            case .traditionalChinese, .simplifiedChinese: return "zh-TW"
+            default: break
+            }
+        }
+        return "en-US"
+    }
+    
     func speak(_ text: String, localeID: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         
-        // 若正在錄音先強制關閉，確保麥克風不搶占音訊輸出通道
         if isRecording {
             stopRecording(triggerCallback: false, onFinalStop: nil)
         }
@@ -356,11 +377,11 @@ class SpeechManager: ObservableObject {
             synthesizer.stopSpeaking(at: .immediate)
         }
         
+        activeSpeakingText = cleaned
         let utterance = AVSpeechUtterance(string: cleaned)
-        // 優先抓完整語系代碼 (如 ko-KR)，若裝置未下載該語系高音質包則退回雙碼前綴 (ko)
         let langPrefix = String(localeID.prefix(2))
         utterance.voice = AVSpeechSynthesisVoice(language: localeID) ?? AVSpeechSynthesisVoice(language: langPrefix)
-        utterance.rate = 0.48
+        utterance.rate = 0.46
         utterance.volume = 1.0
         synthesizer.speak(utterance)
     }
@@ -633,7 +654,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 1：ANE 秒翻疊字 + 單點即問 AI 解說
+    // MARK: - 分頁 1：ANE 秒翻疊字 + 原文發音播放 + 單點即問 AI
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -741,14 +762,14 @@ struct ContentView: View {
                                 Text("逐項偵測清單（共 \(ocrBlocks.count) 處）")
                                     .font(.subheadline.bold())
                                 Spacer()
-                                Text("點擊任一項即問 AI")
+                                Text("點喇叭聽原文・點文字問 AI")
                                     .font(.caption2)
-                                    .foregroundColor(.purple)
+                                    .foregroundColor(.secondary)
                             }
                             
                             ForEach(ocrBlocks) { block in
                                 VStack(alignment: .leading, spacing: 6) {
-                                    HStack(alignment: .top, spacing: 8) {
+                                    HStack(alignment: .center, spacing: 8) {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text("[\(block.id)] \(block.originalText)")
                                                 .font(.caption)
@@ -757,7 +778,24 @@ struct ContentView: View {
                                                 .font(.subheadline.bold())
                                                 .foregroundColor(block.translatedText.isEmpty ? .gray : .primary)
                                         }
-                                        Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            askAIForBlock(block)
+                                        }
+                                        
+                                        // 播放該段原文的母語發音
+                                        Button {
+                                            speech.speakAutoDetect(block.originalText)
+                                        } label: {
+                                            Image(systemName: "speaker.wave.2.fill")
+                                                .font(.caption.bold())
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.blue)
+                                        .controlSize(.small)
+                                        
+                                        // 單點即問 AI
                                         Button {
                                             askAIForBlock(block)
                                         } label: {
@@ -767,13 +805,13 @@ struct ContentView: View {
                                                 } else {
                                                     Image(systemName: "sparkles")
                                                 }
-                                                Text("AI 解說")
+                                                Text("AI")
                                             }
                                             .font(.caption2.bold())
                                         }
                                         .buttonStyle(.bordered)
                                         .tint(.purple)
-                                        .controlSize(.mini)
+                                        .controlSize(.small)
                                     }
                                     
                                     if let explanation = blockExplanations[block.id] {
@@ -791,10 +829,6 @@ struct ContentView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(Color(.secondarySystemBackground))
                                 .cornerRadius(9)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    askAIForBlock(block)
-                                }
                             }
                         }
                     }
@@ -803,7 +837,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("ANE 0.5 秒全圖秒翻疊字・支援日韓中英自動語系辨識\n點擊下方任一菜名或酒款，Qwen 1 秒內給出白話解說")
+                        Text("ANE 0.5 秒全圖秒翻疊字・支援日韓中英自動語系辨識\n每列皆可點擊 🔊 即時聆聽原文母語發音，或點 AI 取得白話解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1091,7 +1125,7 @@ struct ContentView: View {
                 ocrBlocks = updated
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
                 let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                ocrStatus = String(format: "完成（%.2f 秒）！點擊下方任一項目可單點 AI 解說", elapsed)
+                ocrStatus = String(format: "完成（%.2f 秒）！點 🔊 聽原文發音，或點 AI 問解說", elapsed)
                 
             case .voiceSingle:
                 let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1129,7 +1163,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - Apple Vision OCR 辨識（啟用自動多語系偵測，解決韓文變亂碼與淺底字漏抓）
+    // MARK: - Apple Vision OCR 辨識
     private func processImageOCR(_ image: UIImage, allowRotateRetry: Bool) {
         guard let rawCG = image.cgImage else { return }
         ocrStatus = allowRotateRetry ? "正在執行高精度多語系偵測..." : "偵測到倒置畫面，已自動轉正 180° 重新辨識..."
@@ -1143,7 +1177,6 @@ struct ContentView: View {
             
             var rawItems: [(text: String, box: CGRect, isVertical: Bool)] = []
             for obs in observations {
-                // 提高信心度門檻過濾瓶身反光或背景雜訊誤判
                 guard obs.confidence >= 0.35, let top = obs.topCandidates(1).first else { continue }
                 let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !str.isEmpty else { continue }
