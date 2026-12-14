@@ -82,7 +82,8 @@ struct CulinaryPostProcessor {
             ("若雞唐揚", "日式炸嫩雞"),
             ("唐揚", "日式炸雞"),
             ("刺身盛合", "綜合生魚片"),
-            ("お通し", "餐前小菜(座位費)")
+            ("お通し", "餐前小菜(座位費)"),
+            ("毛空的眼睛", "貓空之眼")
         ]
         
         for (bad, good) in replacements {
@@ -207,7 +208,7 @@ class OfflineLLMEngine: ObservableObject {
             }
         }
         
-        let sysPrompt = "用\(targetLang.rawValue)在50字內白話解釋此菜名/酒款(Proof除2為%)/告示，直接講重點無開場白。"
+        let sysPrompt = "用\(targetLang.rawValue)在60字內白話解釋此菜名/酒款(Proof除2為%)/告示段落，直接講重點無開場白。"
         bot.template = .chatML(sysPrompt)
         bot.history = []
         
@@ -223,7 +224,6 @@ class OfflineLLMEngine: ObservableObject {
         var finalReply = await bot.getCompletion(from: bot.preprocess(query, []))
         var finalTrimmed = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
         
-        // 若底層剛釋放前一個執行緒導致首次回傳空字串，自動補跑一次防止卡死
         if finalTrimmed.isEmpty && currentGenID == genID {
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard currentGenID == genID else { return }
@@ -278,7 +278,7 @@ class OfflineLLMEngine: ObservableObject {
     }
 }
 
-// MARK: - 離線語音辨識與朗讀管理器（支援原文語系自動偵測發音）
+// MARK: - 離線語音辨識與朗讀管理器
 @MainActor
 class SpeechManager: ObservableObject {
     @Published var isRecording = false
@@ -458,7 +458,6 @@ extension UIImage {
         return normalized
     }
     
-    /// 任意角度旋轉（支援 90° 順時針橫轉直與 180° 上下顛倒轉正）
     func rotated(degrees: CGFloat) -> UIImage {
         let radians = degrees * .pi / 180.0
         var newSize = CGRect(origin: .zero, size: size)
@@ -500,13 +499,12 @@ extension UIImage {
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
                 
-                let padX = max(2.0, min(6.0, rectW * 0.03))
-                let padY: CGFloat = 0.0
+                let padX = max(2.0, min(6.0, rectW * 0.025))
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
-                    y: max(0, rectY - padY),
+                    y: max(0, rectY),
                     width: min(size.width - max(0, rectX - padX), rectW + padX * 2),
-                    height: rectH + padY * 2
+                    height: rectH
                 )
                 
                 let path = UIBezierPath(roundedRect: bgRect, cornerRadius: max(2.0, min(8.0, min(rectW, rectH) * 0.12)))
@@ -516,7 +514,7 @@ extension UIImage {
                 
                 let innerW = max(10.0, bgRect.width - 6.0)
                 let innerH = max(10.0, bgRect.height - 2.0)
-                let isMultiLineBox = (rectH > size.height * 0.025 && displayStr.count > 12)
+                let isMultiLineBox = (rectH > size.height * 0.022 && displayStr.count > 12)
                 
                 let paragraphStyle = NSMutableParagraphStyle()
                 paragraphStyle.alignment = isMultiLineBox ? .left : .center
@@ -528,9 +526,9 @@ extension UIImage {
                 var fontSize: CGFloat
                 if isMultiLineBox {
                     let areaEstimated = sqrt((innerW * innerH) / charCount) * 0.90
-                    fontSize = min(max(14.0, areaEstimated), maxAllowedFont)
+                    fontSize = min(max(13.0, areaEstimated), maxAllowedFont)
                 } else {
-                    fontSize = max(12.0, min(rectH * 0.80, maxAllowedFont))
+                    fontSize = max(11.0, min(rectH * 0.78, maxAllowedFont))
                 }
                 
                 var attrs: [NSAttributedString.Key: Any] = [
@@ -547,7 +545,7 @@ extension UIImage {
                     context: nil
                 )
                 
-                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 10.0 {
+                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 9.5 {
                     fontSize -= max(1.0, fontSize * 0.06)
                     attrs[.font] = UIFont.boldSystemFont(ofSize: fontSize)
                     bounding = nsStr.boundingRect(
@@ -594,6 +592,8 @@ struct ContentView: View {
     @State private var showOverlay = true
     @State private var ocrStatus = ""
     @State private var savedToast = false
+    @State private var copiedAllToast = false
+    @State private var copiedBlockID: Int?
     @State private var skipNextImageChange = false
     @State private var selectedBlockID: Int?
     @State private var blockExplanations: [Int: String] = [:]
@@ -699,7 +699,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 1：ANE 秒翻疊字 + 90°/180° 旋轉 + 原文發音播放 + 單點即問 AI
+    // MARK: - 分頁 1：ANE 段落合併秒翻 + 原文複製 + 發音播放 + 單點即問 AI
     private var imageTranslationView: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -746,7 +746,6 @@ struct ContentView: View {
                         
                         Spacer()
                         
-                        // 順時針旋轉 90°（橫拍/側躺照片轉正專用）
                         Button {
                             let rotated = img.rotated(degrees: 90)
                             skipNextImageChange = true
@@ -759,7 +758,6 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         
-                        // 上下翻轉 180°（完全倒拍照片轉正專用）
                         Button {
                             let flipped = img.rotated(degrees: 180)
                             skipNextImageChange = true
@@ -808,53 +806,83 @@ struct ContentView: View {
                     if !ocrBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("逐項偵測清單（共 \(ocrBlocks.count) 處）")
+                                Text("段落合併清單（共 \(ocrBlocks.count) 段）")
                                     .font(.subheadline.bold())
                                 Spacer()
-                                Text("點 🔊 聽原文・點 AI 問解說")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                Button {
+                                    let allOriginal = ocrBlocks.map { $0.originalText }.joined(separator: "\n")
+                                    UIPasteboard.general.string = allOriginal
+                                    copiedAllToast = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedAllToast = false }
+                                } label: {
+                                    Label(copiedAllToast ? "已複製全部" : "複製全部原文", systemImage: copiedAllToast ? "checkmark" : "doc.on.doc")
+                                        .font(.caption2.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
                             
                             ForEach(ocrBlocks) { block in
                                 VStack(alignment: .leading, spacing: 6) {
-                                    HStack(alignment: .center, spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 3) {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        VStack(alignment: .leading, spacing: 4) {
                                             Text("[\(block.id)] \(block.originalText)")
                                                 .font(.caption)
                                                 .foregroundColor(.secondary)
+                                                .textSelection(.enabled)
                                             Text(block.translatedText.isEmpty ? "（翻譯中...）" : block.translatedText)
                                                 .font(.subheadline.bold())
                                                 .foregroundColor(block.translatedText.isEmpty ? .gray : .primary)
+                                                .textSelection(.enabled)
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         
-                                        Button {
-                                            speech.speakAutoDetect(block.originalText)
-                                        } label: {
-                                            Image(systemName: "speaker.wave.2.fill")
-                                                .font(.caption.bold())
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .tint(.blue)
-                                        .controlSize(.small)
-                                        
-                                        Button {
-                                            askAIForBlock(block)
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                if selectedBlockID == block.id && llmEngine.isGenerating {
-                                                    ProgressView().controlSize(.mini)
-                                                } else {
-                                                    Image(systemName: "sparkles")
+                                        VStack(spacing: 6) {
+                                            HStack(spacing: 4) {
+                                                // 複製該段原文外文
+                                                Button {
+                                                    UIPasteboard.general.string = block.originalText
+                                                    copiedBlockID = block.id
+                                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                                        if copiedBlockID == block.id { copiedBlockID = nil }
+                                                    }
+                                                } label: {
+                                                    Image(systemName: copiedBlockID == block.id ? "checkmark" : "doc.on.doc")
+                                                        .font(.caption2.bold())
                                                 }
-                                                Text("AI")
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.mini)
+                                                
+                                                // 播放該段原文發音
+                                                Button {
+                                                    speech.speakAutoDetect(block.originalText)
+                                                } label: {
+                                                    Image(systemName: "speaker.wave.2.fill")
+                                                        .font(.caption2.bold())
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .tint(.blue)
+                                                .controlSize(.mini)
                                             }
-                                            .font(.caption2.bold())
+                                            
+                                            // 單點即問 AI
+                                            Button {
+                                                askAIForBlock(block)
+                                            } label: {
+                                                HStack(spacing: 2) {
+                                                    if selectedBlockID == block.id && llmEngine.isGenerating {
+                                                        ProgressView().controlSize(.mini)
+                                                    } else {
+                                                        Image(systemName: "sparkles")
+                                                    }
+                                                    Text("AI 解說")
+                                                }
+                                                .font(.caption2.bold())
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .tint(.purple)
+                                            .controlSize(.mini)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .tint(.purple)
-                                        .controlSize(.small)
                                     }
                                     
                                     if let explanation = blockExplanations[block.id] {
@@ -880,7 +908,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("支援 ↻ 90° 旋轉與 ↕ 180° 上下翻轉自動重掃\n每列皆可點擊 🔊 即時聆聽原文母語發音，或點 AI 取得白話解說")
+                        Text("支援長段落自動合併整句翻譯・日文直排與低對比文字增強偵測\n每段皆可一鍵複製原文、聽發音或呼喚 AI 白話解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -894,7 +922,7 @@ struct ContentView: View {
     
     private func askAIForBlock(_ block: OCRBlock) {
         selectedBlockID = block.id
-        blockExplanations[block.id] = "🧠 正在解讀此項..."
+        blockExplanations[block.id] = "🧠 正在解讀此段..."
         Task {
             await llmEngine.explainSingleBlock(block, targetLang: targetLang) { streamText in
                 blockExplanations[block.id] = streamText
@@ -902,7 +930,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 分頁 2：雙向即時語音翻譯（含在地自然語氣潤飾）
+    // MARK: - 分頁 2：雙向即時語音翻譯
     private var voiceTranslationView: some View {
         VStack(spacing: 12) {
             HStack {
@@ -1132,7 +1160,7 @@ struct ContentView: View {
             case .ocrBatch:
                 guard !ocrBlocks.isEmpty, let baseImg = capturedImage else { return }
                 let startTime = CFAbsoluteTimeGetCurrent()
-                ocrStatus = "ANE 正在處理 \(ocrBlocks.count) 處文字..."
+                ocrStatus = "ANE 正在翻譯 \(ocrBlocks.count) 個完整段落..."
                 
                 var updated = ocrBlocks
                 var requests: [TranslationSession.Request] = []
@@ -1168,7 +1196,7 @@ struct ContentView: View {
                 ocrBlocks = updated
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
                 let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-                ocrStatus = String(format: "完成（%.2f 秒）！點 🔊 聽原文發音，或點 AI 問解說", elapsed)
+                ocrStatus = String(format: "完成（%.2f 秒）！已合併長段落，可複製原文或問 AI", elapsed)
                 
             case .voiceSingle:
                 let spoken = speech.recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1206,10 +1234,10 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - Apple Vision OCR 辨識
+    // MARK: - Apple Vision OCR 辨識（智慧橫排段落合併 ＋ 日文直排與低對比小字強化）
     private func processImageOCR(_ image: UIImage, allowRotateRetry: Bool) {
         guard let rawCG = image.cgImage else { return }
-        ocrStatus = allowRotateRetry ? "正在執行高精度多語系偵測..." : "已旋轉畫面，正在重新辨識..."
+        ocrStatus = allowRotateRetry ? "正在執行高精度段落與直排偵測..." : "已旋轉畫面，正在重新辨識..."
         ocrBlocks = []
         blockExplanations = [:]
         selectedBlockID = nil
@@ -1220,12 +1248,14 @@ struct ContentView: View {
             
             var rawItems: [(text: String, box: CGRect, isVertical: Bool)] = []
             for obs in observations {
-                guard obs.confidence >= 0.35, let top = obs.topCandidates(1).first else { continue }
+                // 放寬信心度至 0.22 搶救木匾與右側直排小字，並過濾純無意義標點碎片
+                guard obs.confidence >= 0.22, let top = obs.topCandidates(1).first else { continue }
                 let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !str.isEmpty else { continue }
+                guard str.count >= 2 || str.range(of: #"[A-Za-z0-9\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) != nil else { continue }
                 
                 let box = obs.boundingBox
-                let isVert = box.height > box.width * 1.35 && str.count >= 4
+                // 放寬直排判斷（高 > 寬 * 1.18 且 >= 2 字，涵蓋「営業中」等短直排看板）
+                let isVert = box.height > box.width * 1.18 && str.count >= 2
                 rawItems.append((str, box, isVert))
             }
             
@@ -1239,8 +1269,13 @@ struct ContentView: View {
                 return
             }
             
-            let verticalItems = rawItems.filter { $0.isVertical }.sorted { $0.box.maxX > $1.box.maxX }
-            let horizontalItems = rawItems.filter { !$0.isVertical }
+            // 1. 直排文字由右至左、由上至下合併同一欄
+            let verticalItems = rawItems.filter { $0.isVertical }.sorted {
+                if abs($0.box.midX - $1.box.midX) > 0.03 {
+                    return $0.box.maxX > $1.box.maxX
+                }
+                return $0.box.maxY > $1.box.maxY
+            }
             
             var mergedVertical: [(text: String, box: CGRect)] = []
             for item in verticalItems {
@@ -1249,18 +1284,51 @@ struct ContentView: View {
                     let horizontalGap = prev.box.minX - item.box.maxX
                     let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
                     let minH = min(prev.box.height, item.box.height)
-                    if horizontalGap < 0.04 && horizontalGap > -0.02 && yOverlap > minH * 0.5 {
-                        let unionBox = prev.box.union(item.box)
-                        mergedVertical[lastIdx] = (prev.text + item.text, unionBox)
+                    // 同一欄上下接續或緊鄰右至左換行（僅在兩者皆為長句時合併，避免把獨立菜單菜名黏成一坨）
+                    if horizontalGap < 0.025 && horizontalGap > -0.015 && yOverlap > minH * 0.6 && prev.text.count >= 6 && item.text.count >= 6 {
+                        mergedVertical[lastIdx] = (prev.text + item.text, prev.box.union(item.box))
                         continue
                     }
                 }
                 mergedVertical.append((item.text, item.box))
             }
             
+            // 2. 橫排文字由上至下排序，並將同一欄內的連續多行自動合併成完整句子/段落
+            let horizontalItems = rawItems.filter { !$0.isVertical }.sorted {
+                if abs($0.box.midY - $1.box.midY) > 0.012 {
+                    return $0.box.maxY > $1.box.maxY
+                }
+                return $0.box.minX < $1.box.minX
+            }
+            
+            var mergedHorizontal: [(text: String, box: CGRect)] = []
+            for item in horizontalItems {
+                if let lastIdx = mergedHorizontal.indices.last {
+                    let prev = mergedHorizontal[lastIdx]
+                    // Vision 座標原點在左下角，prev 在上方故 prev.minY >= item.maxY
+                    let verticalGap = prev.box.minY - item.box.maxY
+                    let maxLineH = max(prev.box.height, item.box.height)
+                    let leftAligned = abs(prev.box.minX - item.box.minX) < 0.045
+                    let xOverlap = min(prev.box.maxX, item.box.maxX) - max(prev.box.minX, item.box.minX)
+                    let sameColumn = leftAligned || (xOverlap > min(prev.box.width, item.box.width) * 0.55)
+                    
+                    // 判斷是否遇到新的條列項（例如 "1.", "2.", "10.", "•"）或獨立短標籤
+                    let startsNewBullet = item.text.range(of: #"^([0-9]{1,2}[\.\)\、]|[•・\-])\s*"#, options: .regularExpression) != nil
+                    let prevIsShortTitle = prev.text.count <= 14 && !prev.text.contains(" ")
+                    
+                    // 只要在同一欄、行距緊密（< 0.9 倍行高）、且不是新條列開頭，就合併為完整段落！
+                    if sameColumn && verticalGap > -maxLineH * 0.35 && verticalGap < maxLineH * 0.90 && !startsNewBullet && !prevIsShortTitle {
+                        let sep = Self.needsSpaceBetween(prev.text, item.text) ? " " : ""
+                        mergedHorizontal[lastIdx] = (prev.text + sep + item.text, prev.box.union(item.box))
+                        continue
+                    }
+                }
+                mergedHorizontal.append((item.text, item.box))
+            }
+            
             var detected: [OCRBlock] = []
             var counter = 1
-            for h in horizontalItems {
+            for h in mergedHorizontal {
                 detected.append(OCRBlock(id: counter, originalText: h.text, translatedText: "", boundingBox: h.box))
                 counter += 1
             }
@@ -1284,13 +1352,19 @@ struct ContentView: View {
             request.automaticallyDetectsLanguage = true
         }
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["ko-KR", "ja-JP", "zh-Hant", "en-US"]
+        request.recognitionLanguages = ["ja-JP", "zh-Hant", "en-US", "ko-KR"]
         request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.004
+        request.minimumTextHeight = 0.0025
         
         DispatchQueue.global(qos: .userInitiated).async {
             let handler = VNImageRequestHandler(cgImage: rawCG, options: [:])
             try? handler.perform([request])
         }
+    }
+    
+    /// 英文/數字接續時補空格，中日韓文字接續時直接相連
+    private static func needsSpaceBetween(_ a: String, _ b: String) -> Bool {
+        guard let lastChar = a.last, let firstChar = b.first else { return false }
+        return lastChar.isASCII && firstChar.isASCII
     }
 }
