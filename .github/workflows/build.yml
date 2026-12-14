@@ -4,10 +4,20 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "選擇 macOS 編譯機台池（塞車時切換）"
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-15
+          - macos-26
+          - macos-15-intel
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
 
     steps:
       - name: Checkout code
