@@ -559,13 +559,12 @@ extension UIImage {
         }
     }
     
-    /// 疊字渲染引擎：加入「二維碰撞分離（De-Overlap）」，保證黑框與譯文絕不互疊、不切字
+    /// 疊字渲染引擎（統一基準字級 ＋ 實心遮罩蓋死殘影 ＋ 防重疊）
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         
-        // 1. 只篩選需要覆蓋譯文的區塊（跳過原本就已經是目標語言的文字）
         var drawItems: [(block: OCRBlock, rect: CGRect)] = blocks
             .filter { $0.needsOverlay }
             .map { block in
@@ -574,7 +573,7 @@ extension UIImage {
                 let rectH = max(14.0, box.height * size.height)
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
-                let padX = max(2.0, min(6.0, rectW * 0.02))
+                let padX = max(3.0, min(8.0, rectW * 0.025))
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
                     y: max(0, rectY),
@@ -585,8 +584,8 @@ extension UIImage {
             }
             .sorted { $0.rect.minY < $1.rect.minY }
         
-        // 2. 二維碰撞分離：若同一欄內上下兩塊黑框重疊（常見於斜拍解說牌），乾淨切開共享邊界
-        let minGap = max(3.0, size.height * 0.002)
+        // 1. 二維碰撞分離（De-Overlap）
+        let minGap = max(4.0, size.height * 0.0025)
         if drawItems.count > 1 {
             for i in 0..<(drawItems.count - 1) {
                 for j in (i + 1)..<drawItems.count {
@@ -598,11 +597,9 @@ extension UIImage {
                     
                     if rJ.minY < rI.maxY + minGap {
                         let overlapY = (rI.maxY + minGap) - rJ.minY
-                        // 先將上框底邊適度內縮（斜拍外接框下方多半為空白斜邊）
                         let trimI = min(overlapY * 0.55, rI.height * 0.35)
                         drawItems[i].rect.size.height = max(16.0, rI.height - trimI)
                         
-                        // 下框頂邊對齊上框底邊 + 安全間距，並保持可讀高度避免被壓扁
                         let newMinYJ = drawItems[i].rect.maxY + minGap
                         let remainingH = rJ.maxY - newMinYJ
                         let safeMinH = max(16.0, min(rJ.height * 0.72, size.height - newMinYJ))
@@ -613,69 +610,96 @@ extension UIImage {
             }
         }
         
-        // 3. 繪製背景框與自適應字級白字
-        return renderer.image { ctx in
-            draw(in: CGRect(origin: .zero, size: size))
-            let cgContext = ctx.cgContext
+        // 2. 預先計算所有區塊的最適字級，並求出「全局中位數上限」，防止字體忽大忽小
+        func computeBestFontSize(for text: String, in bgRect: CGRect, cap: CGFloat) -> CGFloat {
+            let padX = max(5.0, min(12.0, bgRect.width * 0.03))
+            let padY = max(3.0, min(8.0, bgRect.height * 0.05))
+            let innerW = max(10.0, bgRect.width - padX * 2)
+            let innerH = max(10.0, bgRect.height - padY * 2)
+            let isMultiLine = (bgRect.height > size.height * 0.022 && text.count > 8)
             
-            for item in drawItems {
-                let block = item.block
-                let bgRect = item.rect
-                let displayStr = block.translatedText.isEmpty ? block.originalText : block.translatedText
-                
-                let corner = max(3.0, min(10.0, min(bgRect.width, bgRect.height) * 0.14))
-                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: corner)
-                cgContext.setFillColor(UIColor.black.withAlphaComponent(0.88).cgColor)
-                cgContext.addPath(path.cgPath)
-                cgContext.fillPath()
-                
-                let padX = max(4.0, min(10.0, bgRect.width * 0.025))
-                let padY = max(2.0, min(8.0, bgRect.height * 0.04))
-                let innerW = max(10.0, bgRect.width - padX * 2)
-                let innerH = max(10.0, bgRect.height - padY * 2)
-                let isMultiLineBox = (bgRect.height > size.height * 0.024 && displayStr.count > 12)
-                
-                let charCount = CGFloat(max(1, displayStr.count))
-                let maxAllowedFont = max(42.0, size.height * 0.040)
-                var fontSize: CGFloat
-                if isMultiLineBox {
-                    let areaEstimated = sqrt((innerW * innerH) / (charCount * 1.18))
-                    fontSize = min(max(12.0, areaEstimated), maxAllowedFont)
-                } else {
-                    fontSize = max(11.0, min(innerH * 0.78, maxAllowedFont))
-                }
-                
-                func makeAttrs(size fSize: CGFloat) -> [NSAttributedString.Key: Any] {
-                    let pStyle = NSMutableParagraphStyle()
-                    pStyle.alignment = isMultiLineBox ? .left : .center
-                    pStyle.lineBreakMode = .byWordWrapping
-                    pStyle.lineSpacing = isMultiLineBox ? max(1.5, fSize * 0.16) : 0.0
-                    return [
-                        .font: UIFont.boldSystemFont(ofSize: fSize),
-                        .foregroundColor: UIColor.white,
-                        .paragraphStyle: pStyle
-                    ]
-                }
-                
-                let nsStr = displayStr as NSString
-                var attrs = makeAttrs(size: fontSize)
-                var bounding = nsStr.boundingRect(
+            let charCount = CGFloat(max(1, text.count))
+            var fSize: CGFloat = isMultiLine
+                ? min(max(12.0, sqrt((innerW * innerH) / (charCount * 1.25))), cap)
+                : max(11.0, min(innerH * 0.72, cap))
+            
+            let nsStr = text as NSString
+            while fSize > 9.0 {
+                let pStyle = NSMutableParagraphStyle()
+                pStyle.alignment = text.count > 6 ? .left : .center
+                pStyle.lineBreakMode = .byWordWrapping
+                pStyle.lineSpacing = isMultiLine ? max(1.5, fSize * 0.18) : 0.0
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: fSize, weight: .semibold),
+                    .paragraphStyle: pStyle
+                ]
+                let bounding = nsStr.boundingRect(
                     with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
                     attributes: attrs,
                     context: nil
                 )
-                
-                while (bounding.height > innerH || (!isMultiLineBox && bounding.width > innerW)) && fontSize > 9.0 {
-                    fontSize -= max(0.8, fontSize * 0.06)
-                    attrs = makeAttrs(size: fontSize)
-                    bounding = nsStr.boundingRect(
-                        with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
-                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                        attributes: attrs,
-                        context: nil
-                    )
+                if bounding.height <= innerH && (isMultiLine || bounding.width <= innerW) {
+                    break
                 }
+                fSize -= max(0.8, fSize * 0.06)
+            }
+            return fSize
+        }
+        
+        let hardMaxCap = max(36.0, size.height * 0.032)
+        let rawSizes: [CGFloat] = drawItems.map { item in
+            let str = item.block.translatedText.isEmpty ? item.block.originalText : item.block.translatedText
+            return computeBestFontSize(for: str, in: item.rect, cap: hardMaxCap)
+        }
+        let sortedSizes = rawSizes.sorted()
+        let unifiedCap: CGFloat = sortedSizes.isEmpty
+            ? hardMaxCap
+            : min(hardMaxCap, sortedSizes[sortedSizes.count / 2] * 1.15)
+        
+        // 3. 繪製高遮蔽率深色底框與統一字級白字
+        return renderer.image { ctx in
+            draw(in: CGRect(origin: .zero, size: size))
+            let cgContext = ctx.cgContext
+            
+            for (index, item) in drawItems.enumerated() {
+                let block = item.block
+                let bgRect = item.rect
+                let displayStr = block.translatedText.isEmpty ? block.originalText : block.translatedText
+                
+                // 97% 不透明深炭黑底，徹底蓋死底下英文殘影
+                let corner = max(4.0, min(10.0, min(bgRect.width, bgRect.height) * 0.15))
+                let path = UIBezierPath(roundedRect: bgRect, cornerRadius: corner)
+                cgContext.setFillColor(UIColor(white: 0.08, alpha: 0.97).cgColor)
+                cgContext.addPath(path.cgPath)
+                cgContext.fillPath()
+                
+                let padX = max(5.0, min(12.0, bgRect.width * 0.03))
+                let padY = max(3.0, min(8.0, bgRect.height * 0.05))
+                let innerW = max(10.0, bgRect.width - padX * 2)
+                let innerH = max(10.0, bgRect.height - padY * 2)
+                let isMultiLine = (bgRect.height > size.height * 0.022 && displayStr.count > 8)
+                
+                let finalFontSize = min(rawSizes[index], unifiedCap)
+                
+                let pStyle = NSMutableParagraphStyle()
+                pStyle.alignment = displayStr.count > 6 ? .left : .center
+                pStyle.lineBreakMode = .byWordWrapping
+                pStyle.lineSpacing = isMultiLine ? max(1.5, finalFontSize * 0.18) : 0.0
+                
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: finalFontSize, weight: .semibold),
+                    .foregroundColor: UIColor.white,
+                    .paragraphStyle: pStyle
+                ]
+                
+                let nsStr = displayStr as NSString
+                let bounding = nsStr.boundingRect(
+                    with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs,
+                    context: nil
+                )
                 
                 let drawHeight = min(innerH, ceil(bounding.height))
                 let textRect = CGRect(
@@ -686,7 +710,7 @@ extension UIImage {
                 )
                 
                 cgContext.saveGState()
-                cgContext.clip(to: bgRect.insetBy(dx: 1.5, dy: 1.5))
+                cgContext.clip(to: bgRect.insetBy(dx: 2.0, dy: 1.5))
                 nsStr.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
                 cgContext.restoreGState()
             }
@@ -1033,7 +1057,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("雙通道高解析切塊偵測・多語系獨立翻譯佇列・防重疊疊字\n每段皆可複製原文、聽母語發音或呼叫 AI 解說")
+                        Text("雙通道高解析切塊偵測・多語系獨立翻譯佇列・統一字級防重疊疊字\n每段皆可複製原文、聽母語發音或呼叫 AI 解說")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1267,7 +1291,7 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - 多語系分組 ANE 翻譯佇列（杜絕韓/英混圖導致語系誤判與韓文漏翻）
+    // MARK: - 多語系分組 ANE 翻譯佇列
     private func startOCRTranslationQueue() {
         ocrBatchStartTime = CFAbsoluteTimeGetCurrent()
         pendingOCRGroups = []
@@ -1286,7 +1310,6 @@ struct ContentView: View {
         }
         ocrBlocks = updated
         
-        // 依區塊數由多到少排列各來源語言群組，逐語系送進對應的 ANE 模型
         pendingOCRGroups = grouped
             .map { (source: $0.key, blockIDs: $0.value) }
             .sorted { $0.blockIDs.count > $1.blockIDs.count }
@@ -1303,7 +1326,7 @@ struct ContentView: View {
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: ocrBlocks)
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - ocrBatchStartTime
-            ocrStatus = String(format: "完成（%.2f 秒）！已分語系精準翻譯並防止重疊", elapsed)
+            ocrStatus = String(format: "完成（%.2f 秒）！已統一字級並防止重疊", elapsed)
             return
         }
         
@@ -1376,7 +1399,6 @@ struct ContentView: View {
                     exportedImage = baseImg.renderTranslatedOverlay(blocks: updated)
                 }
                 
-                // 安全延遲至下一個主執行緒週期，接力翻譯下一個語言群組
                 DispatchQueue.main.async {
                     self.triggerNextOCRGroup()
                 }
@@ -1440,7 +1462,6 @@ struct ContentView: View {
         let currentTarget = targetLang
         
         DispatchQueue.global(qos: .userInitiated).async {
-            // Pass 1：全圖辨識（確保長段落完整不斷裂）
             let pass1 = Self.runVisionOCR(
                 on: rawCG,
                 tileNormalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -1448,7 +1469,6 @@ struct ContentView: View {
                 minTextHeight: 0.003
             )
             
-            // Pass 2：2×2 重疊放大切塊（專補全圖縮圖後遺漏的遠景招牌與右側直排小字菜單）
             let tileDefs: [CGRect] = [
                 CGRect(x: 0.00, y: 0.00, width: 0.56, height: 0.56),
                 CGRect(x: 0.44, y: 0.00, width: 0.56, height: 0.56),
@@ -1492,7 +1512,6 @@ struct ContentView: View {
             }
             group.wait()
             
-            // 合併 Pass 1 與 Pass 2（Pass 1 優先，Pass 2 只補捉未被 Pass 1 覆蓋的新區域）
             var combined = pass1
             for candidate in tileItems {
                 let isDuplicate = combined.contains { existing in
@@ -1503,7 +1522,6 @@ struct ContentView: View {
                 }
             }
             
-            // 倒拍偵測：若正向總計少於 2 個有效文字，自動旋轉 180° 重掃
             if combined.count < 2 && allowRotateRetry {
                 Task { @MainActor in
                     let flipped = image.rotated(degrees: 180)
@@ -1514,10 +1532,8 @@ struct ContentView: View {
                 return
             }
             
-            // 拆分單行中黏連的「韓文 + 英文雙語標題」（如 "동대문운동장 유구Remains of..."）
             let splitItems = combined.flatMap { Self.splitMixedHangulEnglishLine($0) }
             
-            // 整圖語境判定與逐項標記來源語言
             let hasKana = splitItems.contains { ScriptLanguageDetector.containsKana($0.text) }
             let hasHangul = splitItems.contains { ScriptLanguageDetector.containsHangul($0.text) }
             let taggedItems: [RawOCRItem] = splitItems.map { item in
@@ -1530,7 +1546,6 @@ struct ContentView: View {
                 return copy
             }
             
-            // 建構精準分段後的 OCRBlock
             let finalBlocks = Self.buildSmartParagraphBlocks(from: taggedItems, targetLang: currentTarget)
             
             Task { @MainActor in
@@ -1544,7 +1559,6 @@ struct ContentView: View {
         }
     }
     
-    /// 執行單次 Vision OCR 並映射回全圖標準化座標
     private static func runVisionOCR(
         on cgImage: CGImage,
         tileNormalizedRect: CGRect,
@@ -1612,7 +1626,6 @@ struct ContentView: View {
         return results
     }
     
-    /// 檢查兩框是否大幅重疊（用於 Pass 1 / Pass 2 去重）
     private static func boxesSignificantlyOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
         let inter = a.intersection(b)
         guard !inter.isNull, inter.width > 0, inter.height > 0 else { return false }
@@ -1623,7 +1636,6 @@ struct ContentView: View {
         return a.contains(centerB)
     }
     
-    /// 若 Vision 單行將韓文標題與緊鄰英文副標黏在同一字串，自動依語系切開避免送錯引擎
     private static func splitMixedHangulEnglishLine(_ item: RawOCRItem) -> [RawOCRItem] {
         guard !item.isVertical, ScriptLanguageDetector.containsHangul(item.text) else { return [item] }
         let pattern = #"^(.+[\p{Hangul}])\s*([A-Za-z]{2,}(?:\s+[A-Za-z0-9'\-\.]+)+)$"#
@@ -1658,9 +1670,7 @@ struct ContentView: View {
         return [item1, item2]
     }
     
-    /// 空間分群段落合併器（支援多欄排版、抗透視傾斜、語系隔離與完整句合併）
     private static func buildSmartParagraphBlocks(from items: [RawOCRItem], targetLang: AppLanguage) -> [OCRBlock] {
-        // A. 直排文字：由右至左、由上至下排序（僅合併同語系長直排句，獨立菜名不亂黏）
         let verticalItems = items.filter { $0.isVertical }.sorted {
             if abs($0.box.midX - $1.box.midX) > 0.03 {
                 return $0.box.maxX > $1.box.maxX
@@ -1686,7 +1696,6 @@ struct ContentView: View {
             mergedVertical.append((item.text, item.box, item.sourceLang))
         }
         
-        // B. 橫排文字：先依真實中心 Y 由上至下排序，再對「所有開放段落」尋找最佳父段落
         let horizontalItems = items.filter { !$0.isVertical }.sorted {
             if abs($0.quadCenterY - $1.quadCenterY) > 0.008 {
                 return $0.quadCenterY > $1.quadCenterY
@@ -1697,7 +1706,6 @@ struct ContentView: View {
         var clusters: [HorizontalCluster] = []
         
         for item in horizontalItems {
-            // 規則 1：條列編號開頭（如 "1.", "2.", "10.", "•"）必定獨立成新段
             let isExplicitBullet = item.text.range(
                 of: #"^([0-9]{1,2}[\.\)\、]|[•・\-○●■□◆◇★☆①-⑳])\s*"#,
                 options: .regularExpression
@@ -1714,7 +1722,6 @@ struct ContentView: View {
             if !isExplicitBullet && !isNumeric {
                 for idx in clusters.indices {
                     let c = clusters[idx]
-                    // 同語系才能合併（嚴禁韓/英或中/英混黏）
                     guard c.sourceLang == item.sourceLang else { continue }
                     guard !ScriptLanguageDetector.isPureNumberOrPrice(c.text) else { continue }
                     
@@ -1726,19 +1733,13 @@ struct ContentView: View {
                         trimmedPrev.hasSuffix("！") ||
                         trimmedPrev.hasSuffix("？")
                     
-                    // 若上一行句尾已結束，遇到 "9 乘坐..." 這種漏點編號直接開新段
                     if isSpaceNumberBullet && endsWithSentenceEnd { continue }
-                    
-                    // 單段上限保護：已滿 6 行且剛好句點結束就開新段，避免單段過長壓縮字體
                     if c.lineCount >= 6 && endsWithSentenceEnd { continue }
-                    
-                    // 字級落差保護：大標題不跟內文合併
                     if c.lineCount == 1 && c.text.count <= 18 && item.trueLineHeight < c.lastTrueLineH * 0.72 {
                         continue
                     }
                     
                     let refH = max(c.lastTrueLineH, item.trueLineHeight)
-                    // 同欄判定：左對齊或高度水平重疊（支援雙欄排版互不干擾）
                     let leftAligned = abs(c.leftX - item.box.minX) < max(0.045, refH * 2.4)
                     let overlapX = min(c.rightX, item.box.maxX) - max(c.leftX, item.box.minX)
                     let minW = min(c.rightX - c.leftX, item.box.width)
@@ -1746,12 +1747,10 @@ struct ContentView: View {
                     let notShiftedRightCol = item.box.minX < c.leftX + max(0.075, (c.rightX - c.leftX) * 0.35)
                     guard (leftAligned || strongOverlap) && notShiftedRightCol else { continue }
                     
-                    // 抗透視傾斜的真實行距計算（直接比較上一行底邊 vs 本行頂邊）
                     let gap = leftAligned
                         ? (c.lastBottomLeftY - item.topLeft.y)
                         : (c.lastBottomMidY - item.topMidY)
                     
-                    // 未結束的斷句給予較寬鬆行距（1.55x），已結束的句子嚴格要求緊鄰（0.82x）
                     let maxAllowedGap = endsWithSentenceEnd ? (refH * 0.82) : (refH * 1.55)
                     guard gap > -refH * 0.65 && gap < maxAllowedGap else { continue }
                     
