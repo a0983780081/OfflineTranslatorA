@@ -37,6 +37,13 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - OCR 排版模式（菜單逐行 vs 文章段落）
+enum OCRLayoutMode: String, CaseIterable, Identifiable {
+    case lineByLine = "逐行"
+    case paragraph = "段落"
+    var id: String { rawValue }
+}
+
 // MARK: - ANE 任務類型
 enum ActiveANETask {
     case none
@@ -45,7 +52,7 @@ enum ActiveANETask {
     case manualSingle
 }
 
-// MARK: - OCR 文字區塊（新增來源語系與是否需要蓋黑框標記）
+// MARK: - OCR 文字區塊
 struct OCRBlock: Identifiable, Equatable {
     let id: Int
     let originalText: String
@@ -53,6 +60,43 @@ struct OCRBlock: Identifiable, Equatable {
     let boundingBox: CGRect
     let sourceLang: AppLanguage
     let needsOverlay: Bool
+}
+
+// MARK: - 內部 OCR 原始偵測結構（用於免重掃即時切換逐行/段落）
+fileprivate struct RawOCRItem {
+    let text: String
+    let box: CGRect
+    let topLeft: CGPoint
+    let topRight: CGPoint
+    let bottomLeft: CGPoint
+    let bottomRight: CGPoint
+    let trueLineHeight: CGFloat
+    let isVertical: Bool
+    var sourceLang: AppLanguage
+    let confidence: Float
+    
+    var quadCenterY: CGFloat {
+        (topLeft.y + topRight.y + bottomLeft.y + bottomRight.y) / 4.0
+    }
+    var topMidY: CGFloat {
+        (topLeft.y + topRight.y) / 2.0
+    }
+    var bottomMidY: CGFloat {
+        (bottomLeft.y + bottomRight.y) / 2.0
+    }
+}
+
+fileprivate struct HorizontalCluster {
+    var text: String
+    var unionBox: CGRect
+    var lastLineBox: CGRect
+    var lastBottomLeftY: CGFloat
+    var lastBottomMidY: CGFloat
+    var lastTrueLineH: CGFloat
+    var leftX: CGFloat
+    var rightX: CGFloat
+    var lineCount: Int
+    var sourceLang: AppLanguage
 }
 
 // MARK: - 語系偵測輔助工具
@@ -72,12 +116,11 @@ struct ScriptLanguageDetector {
     static func isPureNumberOrPrice(_ s: String) -> Bool {
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.range(
-            of: #"^[\$¥€₩£]?\s*[0-9,.\s/\-:+~%]+(円|원|元|oz|ml|cl|abv|prf|\*)?$"#,
+            of: #"^[\$¥€₩£]?\s*[0-9,.\s/\-:+~%]+(円|원|元|g|kg|oz|ml|cl|abv|prf|\*)?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }
     
-    /// 依據文字本身特徵與整張圖的語境，精準判定單一區塊來源語言
     static func detect(text: String, imageHasKana: Bool, imageHasHangul: Bool) -> AppLanguage {
         if containsHangul(text) { return .ko }
         if containsKana(text) { return .ja }
@@ -489,43 +532,6 @@ struct CameraPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 內部 OCR 原始偵測結構與幾何分群
-private struct RawOCRItem {
-    let text: String
-    let box: CGRect
-    let topLeft: CGPoint
-    let topRight: CGPoint
-    let bottomLeft: CGPoint
-    let bottomRight: CGPoint
-    let trueLineHeight: CGFloat
-    let isVertical: Bool
-    var sourceLang: AppLanguage
-    let confidence: Float
-    
-    var quadCenterY: CGFloat {
-        (topLeft.y + topRight.y + bottomLeft.y + bottomRight.y) / 4.0
-    }
-    var topMidY: CGFloat {
-        (topLeft.y + topRight.y) / 2.0
-    }
-    var bottomMidY: CGFloat {
-        (bottomLeft.y + bottomRight.y) / 2.0
-    }
-}
-
-private struct HorizontalCluster {
-    var text: String
-    var unionBox: CGRect
-    var lastLineBox: CGRect
-    var lastBottomLeftY: CGFloat
-    var lastBottomMidY: CGFloat
-    var lastTrueLineH: CGFloat
-    var leftX: CGFloat
-    var rightX: CGFloat
-    var lineCount: Int
-    var sourceLang: AppLanguage
-}
-
 extension UIImage {
     func fixedOrientation() -> UIImage {
         if imageOrientation == .up { return self }
@@ -610,7 +616,7 @@ extension UIImage {
             }
         }
         
-        // 2. 預先計算所有區塊的最適字級，並求出「全局中位數上限」，防止字體忽大忽小
+        // 2. 預先計算所有區塊的最適字級，並求出全局中位數上限
         func computeBestFontSize(for text: String, in bgRect: CGRect, cap: CGFloat) -> CGFloat {
             let padX = max(5.0, min(12.0, bgRect.width * 0.03))
             let padY = max(3.0, min(8.0, bgRect.height * 0.05))
@@ -667,7 +673,6 @@ extension UIImage {
                 let bgRect = item.rect
                 let displayStr = block.translatedText.isEmpty ? block.originalText : block.translatedText
                 
-                // 97% 不透明深炭黑底，徹底蓋死底下英文殘影
                 let corner = max(4.0, min(10.0, min(bgRect.width, bgRect.height) * 0.15))
                 let path = UIBezierPath(roundedRect: bgRect, cornerRadius: corner)
                 cgContext.setFillColor(UIColor(white: 0.08, alpha: 0.97).cgColor)
@@ -735,7 +740,9 @@ struct ContentView: View {
     @State private var currentOCRGroup: (source: AppLanguage, blockIDs: [Int])?
     @State private var ocrBatchStartTime: CFAbsoluteTime = 0
     
-    // 圖片 OCR 與單點即問狀態
+    // 圖片 OCR 與排版模式狀態
+    @State private var ocrLayoutMode: OCRLayoutMode = .lineByLine
+    @State private var cachedRawOCRItems: [RawOCRItem] = []
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var capturedImage: UIImage?
     @State private var exportedImage: UIImage?
@@ -845,6 +852,11 @@ struct ContentView: View {
                     }
                 }
             }
+            .onChange(of: ocrLayoutMode) { _, _ in
+                if !cachedRawOCRItems.isEmpty {
+                    rebuildBlocksFromCacheAndTranslate()
+                }
+            }
             .translationTask(translationConfig) { session in
                 await executeANETranslation(using: session)
             }
@@ -890,11 +902,20 @@ struct ContentView: View {
                 }
                 
                 if let img = capturedImage {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Toggle("覆蓋譯文", isOn: $showOverlay)
                             .labelsHidden()
                         Text("疊字")
                             .font(.caption.bold())
+                        
+                        // 逐行（菜單） / 段落（文章）即時切換
+                        Picker("排版模式", selection: $ocrLayoutMode) {
+                            ForEach(OCRLayoutMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 96)
                         
                         Spacer()
                         
@@ -958,7 +979,7 @@ struct ContentView: View {
                     if !ocrBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("段落合併清單（共 \(ocrBlocks.count) 段）")
+                                Text("\(ocrLayoutMode.rawValue)清單（共 \(ocrBlocks.count) 項）")
                                     .font(.subheadline.bold())
                                 Spacer()
                                 Button {
@@ -1057,7 +1078,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("雙通道高解析切塊偵測・多語系獨立翻譯佇列・統一字級防重疊疊字\n每段皆可複製原文、聽母語發音或呼叫 AI 解說")
+                        Text("拍菜單切「逐行」單點發音・拍告示切「段落」整句翻譯\n支援即時無痛切換，不需重新拍照")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1071,7 +1092,7 @@ struct ContentView: View {
     
     private func askAIForBlock(_ block: OCRBlock) {
         selectedBlockID = block.id
-        blockExplanations[block.id] = "🧠 正在解讀此段..."
+        blockExplanations[block.id] = "🧠 正在解讀此項..."
         Task {
             await llmEngine.explainSingleBlock(block, targetLang: targetLang) { streamText in
                 blockExplanations[block.id] = streamText
@@ -1292,6 +1313,18 @@ struct ContentView: View {
     }
     
     // MARK: - 多語系分組 ANE 翻譯佇列
+    private func rebuildBlocksFromCacheAndTranslate() {
+        blockExplanations = [:]
+        selectedBlockID = nil
+        let rebuilt = Self.buildBlocks(from: cachedRawOCRItems, targetLang: targetLang, mode: ocrLayoutMode)
+        ocrBlocks = rebuilt
+        if rebuilt.isEmpty {
+            ocrStatus = "未偵測到清晰文字，可點上方「↻」旋轉 90° 或「↕」翻轉 180°"
+        } else {
+            startOCRTranslationQueue()
+        }
+    }
+    
     private func startOCRTranslationQueue() {
         ocrBatchStartTime = CFAbsoluteTimeGetCurrent()
         pendingOCRGroups = []
@@ -1326,7 +1359,7 @@ struct ContentView: View {
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: ocrBlocks)
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - ocrBatchStartTime
-            ocrStatus = String(format: "完成（%.2f 秒）！已統一字級並防止重疊", elapsed)
+            ocrStatus = String(format: "完成（%.2f 秒）！目前模式：%@", elapsed, ocrLayoutMode.rawValue)
             return
         }
         
@@ -1334,7 +1367,7 @@ struct ContentView: View {
         currentOCRGroup = nextGroup
         pendingANETask = .ocrBatch
         isANETranslating = true
-        ocrStatus = "ANE 正在翻譯 \(nextGroup.source.rawValue) 段落（\(nextGroup.blockIDs.count) 段）..."
+        ocrStatus = "ANE 正在翻譯 \(nextGroup.source.rawValue)（\(nextGroup.blockIDs.count) 項）..."
         
         let src = nextGroup.source.localeLanguage
         let tgt = targetLang.localeLanguage
@@ -1453,13 +1486,12 @@ struct ContentView: View {
         guard let rawCG = image.cgImage else { return }
         ocrStatus = allowRotateRetry ? "正在執行全圖＋2×2 高解析切塊掃描..." : "已旋轉畫面，正在重新掃描..."
         ocrBlocks = []
+        cachedRawOCRItems = []
         blockExplanations = [:]
         selectedBlockID = nil
         pendingOCRGroups = []
         currentOCRGroup = nil
         exportedImage = image
-        
-        let currentTarget = targetLang
         
         DispatchQueue.global(qos: .userInitiated).async {
             let pass1 = Self.runVisionOCR(
@@ -1546,15 +1578,9 @@ struct ContentView: View {
                 return copy
             }
             
-            let finalBlocks = Self.buildSmartParagraphBlocks(from: taggedItems, targetLang: currentTarget)
-            
             Task { @MainActor in
-                self.ocrBlocks = finalBlocks
-                if finalBlocks.isEmpty {
-                    self.ocrStatus = "未偵測到清晰文字，可點上方「↻」旋轉 90° 或「↕」翻轉 180°"
-                } else {
-                    self.startOCRTranslationQueue()
-                }
+                self.cachedRawOCRItems = taggedItems
+                self.rebuildBlocksFromCacheAndTranslate()
             }
         }
     }
@@ -1670,7 +1696,8 @@ struct ContentView: View {
         return [item1, item2]
     }
     
-    private static func buildSmartParagraphBlocks(from items: [RawOCRItem], targetLang: AppLanguage) -> [OCRBlock] {
+    /// 依據使用者選擇的模式建構區塊：逐行模式完全不合併；段落模式完整保留整段文章不切斷
+    private static func buildBlocks(from items: [RawOCRItem], targetLang: AppLanguage, mode: OCRLayoutMode) -> [OCRBlock] {
         let verticalItems = items.filter { $0.isVertical }.sorted {
             if abs($0.box.midX - $1.box.midX) > 0.03 {
                 return $0.box.maxX > $1.box.maxX
@@ -1678,6 +1705,45 @@ struct ContentView: View {
             return $0.box.maxY > $1.box.maxY
         }
         
+        let horizontalItems = items.filter { !$0.isVertical }.sorted {
+            if abs($0.quadCenterY - $1.quadCenterY) > 0.008 {
+                return $0.quadCenterY > $1.quadCenterY
+            }
+            return $0.box.minX < $1.box.minX
+        }
+        
+        // 模式 A：逐行模式（專為菜單／酒單設計，每行獨立成項，絕不黏團）
+        if mode == .lineByLine {
+            var blocks: [OCRBlock] = []
+            var counter = 1
+            for h in horizontalItems {
+                let needsOverlay = (h.sourceLang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(h.text)
+                blocks.append(OCRBlock(
+                    id: counter,
+                    originalText: h.text,
+                    translatedText: needsOverlay ? "" : h.text,
+                    boundingBox: h.box,
+                    sourceLang: h.sourceLang,
+                    needsOverlay: needsOverlay
+                ))
+                counter += 1
+            }
+            for v in verticalItems {
+                let needsOverlay = (v.sourceLang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(v.text)
+                blocks.append(OCRBlock(
+                    id: counter,
+                    originalText: v.text,
+                    translatedText: needsOverlay ? "" : v.text,
+                    boundingBox: v.box,
+                    sourceLang: v.sourceLang,
+                    needsOverlay: needsOverlay
+                ))
+                counter += 1
+            }
+            return blocks
+        }
+        
+        // 模式 B：段落模式（專為文章／解說牌設計，不設行數上限，確保整段文章完整不斷裂）
         var mergedVertical: [(text: String, box: CGRect, lang: AppLanguage)] = []
         for item in verticalItems {
             if let lastIdx = mergedVertical.indices.last {
@@ -1686,21 +1752,14 @@ struct ContentView: View {
                 let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
                 let minH = min(prev.box.height, item.box.height)
                 if prev.lang == item.sourceLang &&
-                    horizontalGap < 0.025 && horizontalGap > -0.015 &&
-                    yOverlap > minH * 0.65 &&
-                    prev.text.count >= 6 && item.text.count >= 6 {
+                    horizontalGap < 0.03 && horizontalGap > -0.015 &&
+                    yOverlap > minH * 0.60 &&
+                    prev.text.count >= 5 && item.text.count >= 5 {
                     mergedVertical[lastIdx] = (prev.text + item.text, prev.box.union(item.box), prev.lang)
                     continue
                 }
             }
             mergedVertical.append((item.text, item.box, item.sourceLang))
-        }
-        
-        let horizontalItems = items.filter { !$0.isVertical }.sorted {
-            if abs($0.quadCenterY - $1.quadCenterY) > 0.008 {
-                return $0.quadCenterY > $1.quadCenterY
-            }
-            return $0.box.minX < $1.box.minX
         }
         
         var clusters: [HorizontalCluster] = []
@@ -1733,8 +1792,10 @@ struct ContentView: View {
                         trimmedPrev.hasSuffix("！") ||
                         trimmedPrev.hasSuffix("？")
                     
+                    // 遇到新編號條列（例如 "9 乘坐..."）才另起新段
                     if isSpaceNumberBullet && endsWithSentenceEnd { continue }
-                    if c.lineCount >= 6 && endsWithSentenceEnd { continue }
+                    
+                    // 大標題不與下方小字內文合併
                     if c.lineCount == 1 && c.text.count <= 18 && item.trueLineHeight < c.lastTrueLineH * 0.72 {
                         continue
                     }
@@ -1751,7 +1812,8 @@ struct ContentView: View {
                         ? (c.lastBottomLeftY - item.topLeft.y)
                         : (c.lastBottomMidY - item.topMidY)
                     
-                    let maxAllowedGap = endsWithSentenceEnd ? (refH * 0.82) : (refH * 1.55)
+                    // 放寬連續文章的行距容忍度，確保整段多句文章不會中途被切開
+                    let maxAllowedGap = endsWithSentenceEnd ? (refH * 0.98) : (refH * 1.65)
                     guard gap > -refH * 0.65 && gap < maxAllowedGap else { continue }
                     
                     let score = abs(gap)
