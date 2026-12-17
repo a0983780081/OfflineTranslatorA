@@ -39,8 +39,8 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
 // MARK: - OCR 排版模式（菜單逐行 vs 文章段落）
 enum OCRLayoutMode: String, CaseIterable, Identifiable {
-    case lineByLine = "逐行"
-    case paragraph = "段落"
+    case lineByLine = "菜單逐行"
+    case paragraph = "文章段落"
     var id: String { rawValue }
 }
 
@@ -62,8 +62,8 @@ struct OCRBlock: Identifiable, Equatable {
     let needsOverlay: Bool
 }
 
-// MARK: - 內部 OCR 原始偵測結構（用於免重掃即時切換逐行/段落）
-fileprivate struct RawOCRItem {
+// MARK: - OCR 原始幾何資料結構（供免重掃即時切換逐行/段落）
+struct RawOCRItem {
     let text: String
     let box: CGRect
     let topLeft: CGPoint
@@ -86,10 +86,11 @@ fileprivate struct RawOCRItem {
     }
 }
 
-fileprivate struct HorizontalCluster {
+struct HorizontalCluster {
     var text: String
     var unionBox: CGRect
     var lastLineBox: CGRect
+    var lastLineCenterY: CGFloat
     var lastBottomLeftY: CGFloat
     var lastBottomMidY: CGFloat
     var lastTrueLineH: CGFloat
@@ -97,9 +98,10 @@ fileprivate struct HorizontalCluster {
     var rightX: CGFloat
     var lineCount: Int
     var sourceLang: AppLanguage
+    var isMenuRow: Bool
 }
 
-// MARK: - 語系偵測輔助工具
+// MARK: - 語系與價格特徵偵測
 struct ScriptLanguageDetector {
     static func containsHangul(_ s: String) -> Bool {
         s.range(of: #"\p{Hangul}"#, options: .regularExpression) != nil
@@ -113,10 +115,26 @@ struct ScriptLanguageDetector {
         s.range(of: #"\p{Han}"#, options: .regularExpression) != nil
     }
     
+    /// 偵測 M.P. (Market Price / 時價)，避免被誤翻成「議員」
+    static func isMarketPrice(_ s: String) -> Bool {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^M\.?\s*P\.?$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    
+    /// 純數字與價錢（含 OCR 常把 $ 誤讀成 S 的 "S 35.95" 及 "(1) $17.95 (2) $29.95"）
     static func isPureNumberOrPrice(_ s: String) -> Bool {
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let pattern = #"^(\([0-9]+\)\s*|[0-9]+\)\s*)?([\$¥€₩£S]\s*)?[0-9,.\s/\-:+~%]+(円|원|元|g|kg|oz|ml|cl|abv|prf|\*)?(\s+(\([0-9]+\)\s*)?([\$¥€₩£S]\s*)?[0-9,.\s/\-:+~%]+(円|원|元|g|kg|oz|ml|cl)?)*$"#
+        return trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    
+    /// 菜單右側價格、含稅標記、克數或時價（作為菜單條列錨點）
+    static func isMenuPriceOrWeight(_ s: String) -> Bool {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isPureNumberOrPrice(trimmed) || isMarketPrice(trimmed) { return true }
         return trimmed.range(
-            of: #"^[\$¥€₩£]?\s*[0-9,.\s/\-:+~%]+(円|원|元|g|kg|oz|ml|cl|abv|prf|\*)?$"#,
+            of: #"^(各|約)?\s*[\$¥€₩£S]?\s*[0-9,.\s]+\s*(g|kg|ml|oz|円|원|元)?\s*(\(?\s*(税込|税別|税抜|含稅|未稅|円)\s*\)?)?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }
@@ -147,11 +165,25 @@ struct ScriptLanguageDetector {
     }
 }
 
-// MARK: - 第一層優化：居酒屋與餐飲機翻黑話修正器
+// MARK: - 第一層優化：居酒屋與牛排館機翻黑話修正器
 struct CulinaryPostProcessor {
     static func polish(_ text: String, original: String, target: AppLanguage) -> String {
         guard target == .zhTW else { return text }
         var result = text
+        
+        if ScriptLanguageDetector.isMarketPrice(original) {
+            return "時價"
+        }
+        if original.localizedCaseInsensitiveContains("Porterhouse") {
+            result = result.replacingOccurrences(of: "搬運工", with: "紅屋丁骨牛排")
+        }
+        if original.localizedCaseInsensitiveContains("Bisque") {
+            result = result.replacingOccurrences(of: "餅乾", with: "濃湯")
+        }
+        if original.localizedCaseInsensitiveContains("Short Rib") {
+            result = result.replacingOccurrences(of: "午短排骨", with: "牛小排")
+            result = result.replacingOccurrences(of: "甜菜短排骨", with: "牛小排")
+        }
         
         let replacements: [(String, String)] = [
             ("生西克瓦薩酸", "鮮榨沖繩香檬沙瓦"),
@@ -178,7 +210,11 @@ struct CulinaryPostProcessor {
             ("唐揚", "日式炸雞"),
             ("刺身盛合", "綜合生魚片"),
             ("お通し", "餐前小菜(座位費)"),
-            ("毛空的眼睛", "貓空之眼")
+            ("毛空的眼睛", "貓空之眼"),
+            ("螃蟹蛋糕", "蟹肉餅"),
+            ("蟹蛋糕", "蟹肉餅"),
+            ("羊肉架", "羊排"),
+            ("綠沙夫塔", "綜合生菜沙拉")
         ]
         
         for (bad, good) in replacements {
@@ -189,6 +225,393 @@ struct CulinaryPostProcessor {
             result = String(result.dropLast()) + "沙瓦"
         }
         return result
+    }
+}
+
+// MARK: - 獨立幾何與雙語切分引擎（脫離 MainActor，確保安全多執行緒執行）
+struct OCRLayoutEngine {
+    static func runVisionOCR(
+        on cgImage: CGImage,
+        tileNormalizedRect: CGRect,
+        minConfidence: Float,
+        minTextHeight: Float
+    ) -> [RawOCRItem] {
+        var results: [RawOCRItem] = []
+        let request = VNRecognizeTextRequest { req, _ in
+            guard let observations = req.results as? [VNRecognizedTextObservation] else { return }
+            for obs in observations {
+                guard obs.confidence >= minConfidence, let top = obs.topCandidates(1).first else { continue }
+                let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !str.isEmpty else { continue }
+                guard str.count >= 2 || str.range(of: #"[A-Za-z0-9\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) != nil else { continue }
+                
+                func mapPt(_ p: CGPoint) -> CGPoint {
+                    CGPoint(
+                        x: tileNormalizedRect.origin.x + p.x * tileNormalizedRect.width,
+                        y: tileNormalizedRect.origin.y + p.y * tileNormalizedRect.height
+                    )
+                }
+                
+                let tl = mapPt(obs.topLeft)
+                let tr = mapPt(obs.topRight)
+                let bl = mapPt(obs.bottomLeft)
+                let br = mapPt(obs.bottomRight)
+                let fullBox = CGRect(
+                    x: tileNormalizedRect.origin.x + obs.boundingBox.origin.x * tileNormalizedRect.width,
+                    y: tileNormalizedRect.origin.y + obs.boundingBox.origin.y * tileNormalizedRect.height,
+                    width: obs.boundingBox.width * tileNormalizedRect.width,
+                    height: obs.boundingBox.height * tileNormalizedRect.height
+                )
+                
+                let leftH = hypot(tl.x - bl.x, tl.y - bl.y)
+                let rightH = hypot(tr.x - br.x, tr.y - br.y)
+                let trueH = max(0.003, (leftH + rightH) / 2.0)
+                let isVert = fullBox.height > fullBox.width * 1.25 && str.count >= 2
+                
+                results.append(RawOCRItem(
+                    text: str,
+                    box: fullBox,
+                    topLeft: tl,
+                    topRight: tr,
+                    bottomLeft: bl,
+                    bottomRight: br,
+                    trueLineHeight: trueH,
+                    isVertical: isVert,
+                    sourceLang: .en,
+                    confidence: obs.confidence
+                ))
+            }
+        }
+        
+        if #available(iOS 16.0, *) {
+            request.revision = VNRecognizeTextRequestRevision3
+            request.automaticallyDetectsLanguage = true
+        }
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["ja-JP", "ko-KR", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = true
+        request.minimumTextHeight = minTextHeight
+        
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try? handler.perform([request])
+        return results
+    }
+    
+    static func boxesSignificantlyOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return false }
+        let interArea = inter.width * inter.height
+        let minArea = min(a.width * a.height, b.width * b.height)
+        if minArea > 0 && (interArea / minArea) > 0.30 { return true }
+        let centerB = CGPoint(x: b.midX, y: b.midY)
+        return a.contains(centerB)
+    }
+    
+    /// 拆分同行黏在一起的雙語菜名（支援「韓文+英文」與「英文+日文」），確保各自獨立翻譯與純正發音
+    static func splitMixedBilingualLine(_ item: RawOCRItem) -> [RawOCRItem] {
+        guard !item.isVertical else { return [item] }
+        
+        // 1. 韓文 + 英文（例如 "동대문운동장 유구Remains of Dongdaemun Stadium"）
+        if ScriptLanguageDetector.containsHangul(item.text) {
+            let koEnPattern = #"^(.+[\p{Hangul}])\s*([A-Za-z]{2,}(?:\s+[A-Za-z0-9'\-\.]+)+)$"#
+            if let pair = splitByRegex(item, pattern: koEnPattern, leftLang: .ko, rightLang: .en, leftWeight: 1.55, rightWeight: 1.0) {
+                return pair
+            }
+        }
+        
+        // 2. 英文 + 日文（例如 "Jumbo Shrimp Cocktail ジャンボシュリンプカクテル"）
+        if ScriptLanguageDetector.containsKana(item.text) {
+            let enJaPattern = #"^([A-Za-z][A-Za-z0-9'&\-\.,/\s]{2,}?)\s+([\p{Han}\p{Hiragana}\p{Katakana}].*[\p{Hiragana}\p{Katakana}].*)$"#
+            if let pair = splitByRegex(item, pattern: enJaPattern, leftLang: .en, rightLang: .ja, leftWeight: 1.0, rightWeight: 1.55) {
+                return pair
+            }
+        }
+        
+        return [item]
+    }
+    
+    private static func splitByRegex(
+        _ item: RawOCRItem,
+        pattern: String,
+        leftLang: AppLanguage,
+        rightLang: AppLanguage,
+        leftWeight: CGFloat,
+        rightWeight: CGFloat
+    ) -> [RawOCRItem]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: item.text, range: NSRange(item.text.startIndex..., in: item.text)),
+              let r1 = Range(match.range(at: 1), in: item.text),
+              let r2 = Range(match.range(at: 2), in: item.text) else {
+            return nil
+        }
+        
+        let part1 = String(item.text[r1]).trimmingCharacters(in: .whitespaces)
+        let part2 = String(item.text[r2]).trimmingCharacters(in: .whitespaces)
+        guard !part1.isEmpty, !part2.isEmpty else { return nil }
+        
+        let w1 = CGFloat(part1.count) * leftWeight
+        let w2 = CGFloat(part2.count) * rightWeight
+        let ratio = max(0.15, min(0.85, w1 / max(1.0, w1 + w2)))
+        let gap: CGFloat = min(0.004, item.box.width * 0.02)
+        let splitX = item.box.origin.x + item.box.width * ratio
+        
+        let box1 = CGRect(
+            x: item.box.origin.x,
+            y: item.box.origin.y,
+            width: max(0.01, item.box.width * ratio - gap),
+            height: item.box.height
+        )
+        let box2 = CGRect(
+            x: splitX + gap,
+            y: item.box.origin.y,
+            width: max(0.01, item.box.width * (1.0 - ratio) - gap),
+            height: item.box.height
+        )
+        
+        let item1 = RawOCRItem(
+            text: part1, box: box1,
+            topLeft: item.topLeft, topRight: CGPoint(x: box1.maxX, y: item.topMidY),
+            bottomLeft: item.bottomLeft, bottomRight: CGPoint(x: box1.maxX, y: item.bottomMidY),
+            trueLineHeight: item.trueLineHeight, isVertical: false, sourceLang: leftLang, confidence: item.confidence
+        )
+        let item2 = RawOCRItem(
+            text: part2, box: box2,
+            topLeft: CGPoint(x: box2.minX, y: item.topMidY), topRight: item.topRight,
+            bottomLeft: CGPoint(x: box2.minX, y: item.bottomMidY), bottomRight: item.bottomRight,
+            trueLineHeight: item.trueLineHeight, isVertical: false, sourceLang: rightLang, confidence: item.confidence
+        )
+        return [item1, item2]
+    }
+    
+    /// 依模式建立最終區塊：菜單逐行完全獨立；文章段落嚴禁跨行跳過中間文字且保護含價菜單
+    static func buildBlocks(from items: [RawOCRItem], targetLang: AppLanguage, mode: OCRLayoutMode) -> [OCRBlock] {
+        let verticalItems = items.filter { $0.isVertical }.sorted {
+            if abs($0.box.midX - $1.box.midX) > 0.03 {
+                return $0.box.maxX > $1.box.maxX
+            }
+            return $0.box.maxY > $1.box.maxY
+        }
+        
+        let horizontalItems = items.filter { !$0.isVertical }.sorted {
+            if abs($0.quadCenterY - $1.quadCenterY) > 0.007 {
+                return $0.quadCenterY > $1.quadCenterY
+            }
+            return $0.box.minX < $1.box.minX
+        }
+        
+        func needsOverlayFor(text: String, sourceLang: AppLanguage) -> Bool {
+            if ScriptLanguageDetector.isMarketPrice(text) {
+                return targetLang == .zhTW
+            }
+            if ScriptLanguageDetector.isPureNumberOrPrice(text) {
+                return false
+            }
+            return sourceLang != targetLang
+        }
+        
+        // 模式 A：菜單逐行模式（每行、每道菜、每個語系完全獨立，絕不黏團，單點發音零干擾）
+        if mode == .lineByLine {
+            var blocks: [OCRBlock] = []
+            var counter = 1
+            for h in horizontalItems {
+                let overlay = needsOverlayFor(text: h.text, sourceLang: h.sourceLang)
+                blocks.append(OCRBlock(
+                    id: counter,
+                    originalText: h.text,
+                    translatedText: overlay ? "" : h.text,
+                    boundingBox: h.box,
+                    sourceLang: h.sourceLang,
+                    needsOverlay: overlay
+                ))
+                counter += 1
+            }
+            for v in verticalItems {
+                let overlay = needsOverlayFor(text: v.text, sourceLang: v.sourceLang)
+                blocks.append(OCRBlock(
+                    id: counter,
+                    originalText: v.text,
+                    translatedText: overlay ? "" : v.text,
+                    boundingBox: v.box,
+                    sourceLang: v.sourceLang,
+                    needsOverlay: overlay
+                ))
+                counter += 1
+            }
+            return blocks
+        }
+        
+        // 模式 B：文章段落模式（完整合併連續文章，但嚴禁跨行跳過中間他語系行，且自動避開右側帶價菜單行）
+        var mergedVertical: [(text: String, box: CGRect, lang: AppLanguage)] = []
+        for item in verticalItems {
+            if let lastIdx = mergedVertical.indices.last {
+                let prev = mergedVertical[lastIdx]
+                let horizontalGap = prev.box.minX - item.box.maxX
+                let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
+                let minH = min(prev.box.height, item.box.height)
+                if prev.lang == item.sourceLang &&
+                    horizontalGap < 0.03 && horizontalGap > -0.015 &&
+                    yOverlap > minH * 0.60 &&
+                    prev.text.count >= 5 && item.text.count >= 5 {
+                    mergedVertical[lastIdx] = (prev.text + item.text, prev.box.union(item.box), prev.lang)
+                    continue
+                }
+            }
+            mergedVertical.append((item.text, item.box, item.sourceLang))
+        }
+        
+        // 偵測同水平帶右側是否有價格/時價錨點（即使在段落模式，帶價菜單也不亂糊成一坨）
+        let priceAnchors = horizontalItems.filter { ScriptLanguageDetector.isMenuPriceOrWeight($0.text) }
+        var isMenuRowFlags = Array(repeating: false, count: horizontalItems.count)
+        for (i, item) in horizontalItems.enumerated() {
+            if ScriptLanguageDetector.isMenuPriceOrWeight(item.text) {
+                isMenuRowFlags[i] = true
+                continue
+            }
+            let hasRightPrice = priceAnchors.contains { anchor in
+                anchor.box.minX > item.box.maxX - 0.01 &&
+                abs(anchor.quadCenterY - item.quadCenterY) < max(item.trueLineHeight, anchor.trueLineHeight) * 1.15
+            }
+            if hasRightPrice { isMenuRowFlags[i] = true }
+        }
+        
+        var clusters: [HorizontalCluster] = []
+        
+        for (itemIdx, item) in horizontalItems.enumerated() {
+            let isMenuRow = isMenuRowFlags[itemIdx]
+            let isExplicitBullet = item.text.range(
+                of: #"^([0-9]{1,2}[\.\)\、]|[•・\-○●■□◆◇★☆①-⑳])\s*"#,
+                options: .regularExpression
+            ) != nil
+            let isSpaceNumberBullet = item.text.range(
+                of: #"^[0-9]{1,2}\s+[A-Za-z\p{Han}\p{Hangul}\p{Hiragana}\p{Katakana}]"#,
+                options: .regularExpression
+            ) != nil
+            let isPriceOrNum = ScriptLanguageDetector.isMenuPriceOrWeight(item.text)
+            
+            var bestClusterIdx: Int?
+            var bestScore = CGFloat.greatestFiniteMagnitude
+            
+            if !isMenuRow && !isExplicitBullet && !isPriceOrNum {
+                for idx in clusters.indices {
+                    let c = clusters[idx]
+                    guard !c.isMenuRow else { continue }
+                    guard c.sourceLang == item.sourceLang else { continue }
+                    guard !ScriptLanguageDetector.isMenuPriceOrWeight(c.text) else { continue }
+                    
+                    let trimmedPrev = c.text.trimmingCharacters(in: .whitespaces)
+                    let endsWithSentenceEnd = trimmedPrev.hasSuffix(".") ||
+                        trimmedPrev.hasSuffix("。") ||
+                        trimmedPrev.hasSuffix("!") ||
+                        trimmedPrev.hasSuffix("?") ||
+                        trimmedPrev.hasSuffix("！") ||
+                        trimmedPrev.hasSuffix("？")
+                    
+                    if isSpaceNumberBullet && endsWithSentenceEnd { continue }
+                    if c.lineCount == 1 && c.text.count <= 18 && item.trueLineHeight < c.lastTrueLineH * 0.72 {
+                        continue
+                    }
+                    
+                    let refH = max(c.lastTrueLineH, item.trueLineHeight)
+                    let leftAligned = abs(c.leftX - item.box.minX) < max(0.045, refH * 2.4)
+                    let overlapX = min(c.rightX, item.box.maxX) - max(c.leftX, item.box.minX)
+                    let minW = min(c.rightX - c.leftX, item.box.width)
+                    let strongOverlap = minW > 0 && (overlapX / minW) > 0.55
+                    let notShiftedRightCol = item.box.minX < c.leftX + max(0.075, (c.rightX - c.leftX) * 0.35)
+                    guard (leftAligned || strongOverlap) && notShiftedRightCol else { continue }
+                    
+                    let gap = leftAligned
+                        ? (c.lastBottomLeftY - item.topLeft.y)
+                        : (c.lastBottomMidY - item.topMidY)
+                    
+                    let maxAllowedGap = endsWithSentenceEnd ? (refH * 0.98) : (refH * 1.60)
+                    guard gap > -refH * 0.65 && gap < maxAllowedGap else { continue }
+                    
+                    // 防跳行吞併檢查：若上下兩行之間在同欄位內夾著其他文字（例如日文副標），嚴禁跨越合併！
+                    let colMinX = min(c.leftX, item.box.minX)
+                    let colMaxX = max(c.rightX, item.box.maxX)
+                    let hasInterveningLine = horizontalItems.contains { other in
+                        let strictlyBetweenY = other.quadCenterY < c.lastLineCenterY - refH * 0.35 &&
+                            other.quadCenterY > item.quadCenterY + refH * 0.35
+                        guard strictlyBetweenY else { return false }
+                        let xOv = min(colMaxX, other.box.maxX) - max(colMinX, other.box.minX)
+                        return xOv > min(colMaxX - colMinX, other.box.width) * 0.25
+                    }
+                    if hasInterveningLine { continue }
+                    
+                    let score = abs(gap)
+                    if score < bestScore {
+                        bestScore = score
+                        bestClusterIdx = idx
+                    }
+                }
+            }
+            
+            if let idx = bestClusterIdx {
+                let sep = needsSpaceBetween(clusters[idx].text, item.text, lang: item.sourceLang) ? " " : ""
+                clusters[idx].text += sep + item.text
+                clusters[idx].unionBox = clusters[idx].unionBox.union(item.box)
+                clusters[idx].lastLineBox = item.box
+                clusters[idx].lastLineCenterY = item.quadCenterY
+                clusters[idx].lastBottomLeftY = item.bottomLeft.y
+                clusters[idx].lastBottomMidY = item.bottomMidY
+                clusters[idx].lastTrueLineH = item.trueLineHeight
+                clusters[idx].leftX = min(clusters[idx].leftX, item.box.minX)
+                clusters[idx].rightX = max(clusters[idx].rightX, item.box.maxX)
+                clusters[idx].lineCount += 1
+            } else {
+                clusters.append(HorizontalCluster(
+                    text: item.text,
+                    unionBox: item.box,
+                    lastLineBox: item.box,
+                    lastLineCenterY: item.quadCenterY,
+                    lastBottomLeftY: item.bottomLeft.y,
+                    lastBottomMidY: item.bottomMidY,
+                    lastTrueLineH: item.trueLineHeight,
+                    leftX: item.box.minX,
+                    rightX: item.box.maxX,
+                    lineCount: 1,
+                    sourceLang: item.sourceLang,
+                    isMenuRow: isMenuRow
+                ))
+            }
+        }
+        
+        var blocks: [OCRBlock] = []
+        var counter = 1
+        
+        for c in clusters {
+            let overlay = needsOverlayFor(text: c.text, sourceLang: c.sourceLang)
+            blocks.append(OCRBlock(
+                id: counter,
+                originalText: c.text,
+                translatedText: overlay ? "" : c.text,
+                boundingBox: c.unionBox,
+                sourceLang: c.sourceLang,
+                needsOverlay: overlay
+            ))
+            counter += 1
+        }
+        
+        for v in mergedVertical {
+            let overlay = needsOverlayFor(text: v.text, sourceLang: v.lang)
+            blocks.append(OCRBlock(
+                id: counter,
+                originalText: v.text,
+                translatedText: overlay ? "" : v.text,
+                boundingBox: v.box,
+                sourceLang: v.lang,
+                needsOverlay: overlay
+            ))
+            counter += 1
+        }
+        
+        return blocks
+    }
+    
+    private static func needsSpaceBetween(_ a: String, _ b: String, lang: AppLanguage) -> Bool {
+        if lang == .ko || lang == .en { return true }
+        guard let lastChar = a.last, let firstChar = b.first else { return false }
+        return lastChar.isASCII && firstChar.isASCII
     }
 }
 
@@ -227,12 +650,12 @@ class OfflineLLMEngine: ObservableObject {
                 await MainActor.run {
                     self.bot = loadedBot
                     self.isModelReady = (loadedBot != nil)
-                    self.statusText = loadedBot != nil ? "ANE + Qwen 3B 雙引擎就緒" : "Qwen 模型載入失敗，請重載"
+                    self.statusText = loadedBot != nil ? "ANE + Qwen 3B 就緒 (v2.6)" : "Qwen 模型載入失敗，請重載"
                 }
             }
         } else {
             isModelReady = false
-            statusText = "ANE 秒翻就緒（可選載 Qwen 3B 單點解說）"
+            statusText = "ANE 就緒 (v2.6・可選載 Qwen 3B)"
         }
     }
     
@@ -565,7 +988,7 @@ extension UIImage {
         }
     }
     
-    /// 疊字渲染引擎（統一基準字級 ＋ 實心遮罩蓋死殘影 ＋ 防重疊）
+    /// 疊字渲染引擎（原地微調防重疊不飄移 ＋ 統一字級 ＋ 實心深黑底）
     func renderTranslatedOverlay(blocks: [OCRBlock]) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -579,7 +1002,7 @@ extension UIImage {
                 let rectH = max(14.0, box.height * size.height)
                 let rectX = box.origin.x * size.width
                 let rectY = (1.0 - box.origin.y - box.height) * size.height
-                let padX = max(3.0, min(8.0, rectW * 0.025))
+                let padX = max(2.0, min(6.0, rectW * 0.02))
                 let bgRect = CGRect(
                     x: max(0, rectX - padX),
                     y: max(0, rectY),
@@ -590,8 +1013,8 @@ extension UIImage {
             }
             .sorted { $0.rect.minY < $1.rect.minY }
         
-        // 1. 二維碰撞分離（De-Overlap）
-        let minGap = max(4.0, size.height * 0.0025)
+        // 1. 溫和原地防重疊（雙邊微縮切開共享邊界，確保每一道菜精準對齊右側價錢不飄移）
+        let minGap = max(2.0, size.height * 0.0012)
         if drawItems.count > 1 {
             for i in 0..<(drawItems.count - 1) {
                 for j in (i + 1)..<drawItems.count {
@@ -602,39 +1025,38 @@ extension UIImage {
                     guard minW > 0, overlapX > minW * 0.15 else { continue }
                     
                     if rJ.minY < rI.maxY + minGap {
-                        let overlapY = (rI.maxY + minGap) - rJ.minY
-                        let trimI = min(overlapY * 0.55, rI.height * 0.35)
-                        drawItems[i].rect.size.height = max(16.0, rI.height - trimI)
+                        let overlap = (rI.maxY + minGap) - rJ.minY
+                        let trimI = min(overlap * 0.5, rI.height * 0.25)
+                        drawItems[i].rect.size.height = max(12.0, rI.height - trimI)
                         
                         let newMinYJ = drawItems[i].rect.maxY + minGap
                         let remainingH = rJ.maxY - newMinYJ
-                        let safeMinH = max(16.0, min(rJ.height * 0.72, size.height - newMinYJ))
-                        drawItems[j].rect.origin.y = min(newMinYJ, max(0, size.height - safeMinH))
-                        drawItems[j].rect.size.height = max(safeMinH, remainingH)
+                        drawItems[j].rect.origin.y = min(newMinYJ, max(0, size.height - 12.0))
+                        drawItems[j].rect.size.height = max(12.0, remainingH)
                     }
                 }
             }
         }
         
-        // 2. 預先計算所有區塊的最適字級，並求出全局中位數上限
+        // 2. 預先計算全局中位數字級上限，防止畫面忽大忽小
         func computeBestFontSize(for text: String, in bgRect: CGRect, cap: CGFloat) -> CGFloat {
-            let padX = max(5.0, min(12.0, bgRect.width * 0.03))
-            let padY = max(3.0, min(8.0, bgRect.height * 0.05))
+            let padX = max(4.0, min(10.0, bgRect.width * 0.025))
+            let padY = max(2.0, min(6.0, bgRect.height * 0.04))
             let innerW = max(10.0, bgRect.width - padX * 2)
             let innerH = max(10.0, bgRect.height - padY * 2)
             let isMultiLine = (bgRect.height > size.height * 0.022 && text.count > 8)
             
             let charCount = CGFloat(max(1, text.count))
             var fSize: CGFloat = isMultiLine
-                ? min(max(12.0, sqrt((innerW * innerH) / (charCount * 1.25))), cap)
-                : max(11.0, min(innerH * 0.72, cap))
+                ? min(max(11.0, sqrt((innerW * innerH) / (charCount * 1.25))), cap)
+                : max(10.0, min(innerH * 0.74, cap))
             
             let nsStr = text as NSString
-            while fSize > 9.0 {
+            while fSize > 8.5 {
                 let pStyle = NSMutableParagraphStyle()
-                pStyle.alignment = text.count > 6 ? .left : .center
+                pStyle.alignment = text.count > 5 ? .left : .center
                 pStyle.lineBreakMode = .byWordWrapping
-                pStyle.lineSpacing = isMultiLine ? max(1.5, fSize * 0.18) : 0.0
+                pStyle.lineSpacing = isMultiLine ? max(1.2, fSize * 0.15) : 0.0
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.systemFont(ofSize: fSize, weight: .semibold),
                     .paragraphStyle: pStyle
@@ -648,12 +1070,12 @@ extension UIImage {
                 if bounding.height <= innerH && (isMultiLine || bounding.width <= innerW) {
                     break
                 }
-                fSize -= max(0.8, fSize * 0.06)
+                fSize -= max(0.7, fSize * 0.06)
             }
             return fSize
         }
         
-        let hardMaxCap = max(36.0, size.height * 0.032)
+        let hardMaxCap = max(36.0, size.height * 0.030)
         let rawSizes: [CGFloat] = drawItems.map { item in
             let str = item.block.translatedText.isEmpty ? item.block.originalText : item.block.translatedText
             return computeBestFontSize(for: str, in: item.rect, cap: hardMaxCap)
@@ -661,9 +1083,9 @@ extension UIImage {
         let sortedSizes = rawSizes.sorted()
         let unifiedCap: CGFloat = sortedSizes.isEmpty
             ? hardMaxCap
-            : min(hardMaxCap, sortedSizes[sortedSizes.count / 2] * 1.15)
+            : min(hardMaxCap, sortedSizes[sortedSizes.count / 2] * 1.22)
         
-        // 3. 繪製高遮蔽率深色底框與統一字級白字
+        // 3. 繪製高遮蔽率深黑底與統一字級白字
         return renderer.image { ctx in
             draw(in: CGRect(origin: .zero, size: size))
             let cgContext = ctx.cgContext
@@ -673,14 +1095,14 @@ extension UIImage {
                 let bgRect = item.rect
                 let displayStr = block.translatedText.isEmpty ? block.originalText : block.translatedText
                 
-                let corner = max(4.0, min(10.0, min(bgRect.width, bgRect.height) * 0.15))
+                let corner = max(3.0, min(8.0, min(bgRect.width, bgRect.height) * 0.15))
                 let path = UIBezierPath(roundedRect: bgRect, cornerRadius: corner)
-                cgContext.setFillColor(UIColor(white: 0.08, alpha: 0.97).cgColor)
+                cgContext.setFillColor(UIColor(white: 0.07, alpha: 0.96).cgColor)
                 cgContext.addPath(path.cgPath)
                 cgContext.fillPath()
                 
-                let padX = max(5.0, min(12.0, bgRect.width * 0.03))
-                let padY = max(3.0, min(8.0, bgRect.height * 0.05))
+                let padX = max(4.0, min(10.0, bgRect.width * 0.025))
+                let padY = max(2.0, min(6.0, bgRect.height * 0.04))
                 let innerW = max(10.0, bgRect.width - padX * 2)
                 let innerH = max(10.0, bgRect.height - padY * 2)
                 let isMultiLine = (bgRect.height > size.height * 0.022 && displayStr.count > 8)
@@ -688,9 +1110,9 @@ extension UIImage {
                 let finalFontSize = min(rawSizes[index], unifiedCap)
                 
                 let pStyle = NSMutableParagraphStyle()
-                pStyle.alignment = displayStr.count > 6 ? .left : .center
+                pStyle.alignment = displayStr.count > 5 ? .left : .center
                 pStyle.lineBreakMode = .byWordWrapping
-                pStyle.lineSpacing = isMultiLine ? max(1.5, finalFontSize * 0.18) : 0.0
+                pStyle.lineSpacing = isMultiLine ? max(1.2, finalFontSize * 0.15) : 0.0
                 
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UIFont.systemFont(ofSize: finalFontSize, weight: .semibold),
@@ -715,7 +1137,7 @@ extension UIImage {
                 )
                 
                 cgContext.saveGState()
-                cgContext.clip(to: bgRect.insetBy(dx: 2.0, dy: 1.5))
+                cgContext.clip(to: bgRect.insetBy(dx: 1.5, dy: 1.0))
                 nsStr.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
                 cgContext.restoreGState()
             }
@@ -740,7 +1162,7 @@ struct ContentView: View {
     @State private var currentOCRGroup: (source: AppLanguage, blockIDs: [Int])?
     @State private var ocrBatchStartTime: CFAbsoluteTime = 0
     
-    // 圖片 OCR 與排版模式狀態
+    // 圖片 OCR 與排版模式狀態（預設「菜單逐行」，確保點菜永遠不黏團）
     @State private var ocrLayoutMode: OCRLayoutMode = .lineByLine
     @State private var cachedRawOCRItems: [RawOCRItem] = []
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -866,7 +1288,7 @@ struct ContentView: View {
     // MARK: - 分頁 1：圖片菜單翻譯
     private var imageTranslationView: some View {
         ScrollView {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 HStack(spacing: 10) {
                     Button {
                         showCamera = true
@@ -891,6 +1313,14 @@ struct ContentView: View {
                     }
                 }
                 
+                // 置頂顯眼模式切換列：菜單逐行（獨立單點發音）vs 文章段落（整句合併）
+                Picker("排版模式", selection: $ocrLayoutMode) {
+                    ForEach(OCRLayoutMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                
                 if !ocrStatus.isEmpty {
                     HStack {
                         if isANETranslating { ProgressView().controlSize(.small) }
@@ -902,20 +1332,11 @@ struct ContentView: View {
                 }
                 
                 if let img = capturedImage {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Toggle("覆蓋譯文", isOn: $showOverlay)
                             .labelsHidden()
                         Text("疊字")
                             .font(.caption.bold())
-                        
-                        // 逐行（菜單） / 段落（文章）即時切換
-                        Picker("排版模式", selection: $ocrLayoutMode) {
-                            ForEach(OCRLayoutMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 96)
                         
                         Spacer()
                         
@@ -1078,7 +1499,7 @@ struct ContentView: View {
                         Image(systemName: "doc.text.viewfinder")
                             .font(.system(size: 44))
                             .foregroundColor(.secondary)
-                        Text("拍菜單切「逐行」單點發音・拍告示切「段落」整句翻譯\n支援即時無痛切換，不需重新拍照")
+                        Text("預設「菜單逐行」自動拆分雙語菜名，每道菜獨立聽發音\n拍解說牌可一鍵切「文章段落」免重拍整句翻譯")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -1316,7 +1737,7 @@ struct ContentView: View {
     private func rebuildBlocksFromCacheAndTranslate() {
         blockExplanations = [:]
         selectedBlockID = nil
-        let rebuilt = Self.buildBlocks(from: cachedRawOCRItems, targetLang: targetLang, mode: ocrLayoutMode)
+        let rebuilt = OCRLayoutEngine.buildBlocks(from: cachedRawOCRItems, targetLang: targetLang, mode: ocrLayoutMode)
         ocrBlocks = rebuilt
         if rebuilt.isEmpty {
             ocrStatus = "未偵測到清晰文字，可點上方「↻」旋轉 90° 或「↕」翻轉 180°"
@@ -1335,7 +1756,9 @@ struct ContentView: View {
         
         for i in updated.indices {
             let raw = updated[i].originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if updated[i].sourceLang == targetLang || ScriptLanguageDetector.isPureNumberOrPrice(raw) {
+            if ScriptLanguageDetector.isMarketPrice(raw) {
+                updated[i].translatedText = (targetLang == .zhTW) ? "時價" : raw
+            } else if updated[i].sourceLang == targetLang || ScriptLanguageDetector.isPureNumberOrPrice(raw) {
                 updated[i].translatedText = raw
             } else {
                 grouped[updated[i].sourceLang, default: []].append(updated[i].id)
@@ -1359,7 +1782,7 @@ struct ContentView: View {
                 exportedImage = baseImg.renderTranslatedOverlay(blocks: ocrBlocks)
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - ocrBatchStartTime
-            ocrStatus = String(format: "完成（%.2f 秒）！目前模式：%@", elapsed, ocrLayoutMode.rawValue)
+            ocrStatus = String(format: "完成（%.2f 秒）！v2.6・%@", elapsed, ocrLayoutMode.rawValue)
             return
         }
         
@@ -1494,7 +1917,7 @@ struct ContentView: View {
         exportedImage = image
         
         DispatchQueue.global(qos: .userInitiated).async {
-            let pass1 = Self.runVisionOCR(
+            let pass1 = OCRLayoutEngine.runVisionOCR(
                 on: rawCG,
                 tileNormalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
                 minConfidence: 0.25,
@@ -1531,7 +1954,7 @@ struct ContentView: View {
                         width: pw / imgW,
                         height: ph / imgH
                     )
-                    let found = Self.runVisionOCR(
+                    let found = OCRLayoutEngine.runVisionOCR(
                         on: croppedCG,
                         tileNormalizedRect: actualNormRect,
                         minConfidence: 0.30,
@@ -1547,7 +1970,7 @@ struct ContentView: View {
             var combined = pass1
             for candidate in tileItems {
                 let isDuplicate = combined.contains { existing in
-                    Self.boxesSignificantlyOverlap(existing.box, candidate.box)
+                    OCRLayoutEngine.boxesSignificantlyOverlap(existing.box, candidate.box)
                 }
                 if !isDuplicate {
                     combined.append(candidate)
@@ -1564,7 +1987,7 @@ struct ContentView: View {
                 return
             }
             
-            let splitItems = combined.flatMap { Self.splitMixedHangulEnglishLine($0) }
+            let splitItems = combined.flatMap { OCRLayoutEngine.splitMixedBilingualLine($0) }
             
             let hasKana = splitItems.contains { ScriptLanguageDetector.containsKana($0.text) }
             let hasHangul = splitItems.contains { ScriptLanguageDetector.containsHangul($0.text) }
@@ -1583,309 +2006,5 @@ struct ContentView: View {
                 self.rebuildBlocksFromCacheAndTranslate()
             }
         }
-    }
-    
-    private static func runVisionOCR(
-        on cgImage: CGImage,
-        tileNormalizedRect: CGRect,
-        minConfidence: Float,
-        minTextHeight: Float
-    ) -> [RawOCRItem] {
-        var results: [RawOCRItem] = []
-        let request = VNRecognizeTextRequest { req, _ in
-            guard let observations = req.results as? [VNRecognizedTextObservation] else { return }
-            for obs in observations {
-                guard obs.confidence >= minConfidence, let top = obs.topCandidates(1).first else { continue }
-                let str = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !str.isEmpty else { continue }
-                guard str.count >= 2 || str.range(of: #"[A-Za-z0-9\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) != nil else { continue }
-                
-                func mapPt(_ p: CGPoint) -> CGPoint {
-                    CGPoint(
-                        x: tileNormalizedRect.origin.x + p.x * tileNormalizedRect.width,
-                        y: tileNormalizedRect.origin.y + p.y * tileNormalizedRect.height
-                    )
-                }
-                
-                let tl = mapPt(obs.topLeft)
-                let tr = mapPt(obs.topRight)
-                let bl = mapPt(obs.bottomLeft)
-                let br = mapPt(obs.bottomRight)
-                let fullBox = CGRect(
-                    x: tileNormalizedRect.origin.x + obs.boundingBox.origin.x * tileNormalizedRect.width,
-                    y: tileNormalizedRect.origin.y + obs.boundingBox.origin.y * tileNormalizedRect.height,
-                    width: obs.boundingBox.width * tileNormalizedRect.width,
-                    height: obs.boundingBox.height * tileNormalizedRect.height
-                )
-                
-                let leftH = hypot(tl.x - bl.x, tl.y - bl.y)
-                let rightH = hypot(tr.x - br.x, tr.y - br.y)
-                let trueH = max(0.003, (leftH + rightH) / 2.0)
-                let isVert = fullBox.height > fullBox.width * 1.25 && str.count >= 2
-                
-                results.append(RawOCRItem(
-                    text: str,
-                    box: fullBox,
-                    topLeft: tl,
-                    topRight: tr,
-                    bottomLeft: bl,
-                    bottomRight: br,
-                    trueLineHeight: trueH,
-                    isVertical: isVert,
-                    sourceLang: .en,
-                    confidence: obs.confidence
-                ))
-            }
-        }
-        
-        if #available(iOS 16.0, *) {
-            request.revision = VNRecognizeTextRequestRevision3
-            request.automaticallyDetectsLanguage = true
-        }
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["ja-JP", "ko-KR", "zh-Hant", "en-US"]
-        request.usesLanguageCorrection = true
-        request.minimumTextHeight = minTextHeight
-        
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try? handler.perform([request])
-        return results
-    }
-    
-    private static func boxesSignificantlyOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
-        let inter = a.intersection(b)
-        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return false }
-        let interArea = inter.width * inter.height
-        let minArea = min(a.width * a.height, b.width * b.height)
-        if minArea > 0 && (interArea / minArea) > 0.30 { return true }
-        let centerB = CGPoint(x: b.midX, y: b.midY)
-        return a.contains(centerB)
-    }
-    
-    private static func splitMixedHangulEnglishLine(_ item: RawOCRItem) -> [RawOCRItem] {
-        guard !item.isVertical, ScriptLanguageDetector.containsHangul(item.text) else { return [item] }
-        let pattern = #"^(.+[\p{Hangul}])\s*([A-Za-z]{2,}(?:\s+[A-Za-z0-9'\-\.]+)+)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: item.text, range: NSRange(item.text.startIndex..., in: item.text)),
-              let r1 = Range(match.range(at: 1), in: item.text),
-              let r2 = Range(match.range(at: 2), in: item.text) else {
-            return [item]
-        }
-        
-        let part1 = String(item.text[r1]).trimmingCharacters(in: .whitespaces)
-        let part2 = String(item.text[r2]).trimmingCharacters(in: .whitespaces)
-        guard !part1.isEmpty, !part2.isEmpty else { return [item] }
-        
-        let ratio = CGFloat(part1.count) / CGFloat(max(1, part1.count + part2.count))
-        let splitX = item.box.origin.x + item.box.width * ratio
-        let box1 = CGRect(x: item.box.origin.x, y: item.box.origin.y, width: item.box.width * ratio, height: item.box.height)
-        let box2 = CGRect(x: splitX, y: item.box.origin.y, width: item.box.width * (1.0 - ratio), height: item.box.height)
-        
-        let item1 = RawOCRItem(
-            text: part1, box: box1,
-            topLeft: item.topLeft, topRight: CGPoint(x: splitX, y: item.topMidY),
-            bottomLeft: item.bottomLeft, bottomRight: CGPoint(x: splitX, y: item.bottomMidY),
-            trueLineHeight: item.trueLineHeight, isVertical: false, sourceLang: .ko, confidence: item.confidence
-        )
-        let item2 = RawOCRItem(
-            text: part2, box: box2,
-            topLeft: CGPoint(x: splitX, y: item.topMidY), topRight: item.topRight,
-            bottomLeft: CGPoint(x: splitX, y: item.bottomMidY), bottomRight: item.bottomRight,
-            trueLineHeight: item.trueLineHeight, isVertical: false, sourceLang: .en, confidence: item.confidence
-        )
-        return [item1, item2]
-    }
-    
-    /// 依據使用者選擇的模式建構區塊：逐行模式完全不合併；段落模式完整保留整段文章不切斷
-    private static func buildBlocks(from items: [RawOCRItem], targetLang: AppLanguage, mode: OCRLayoutMode) -> [OCRBlock] {
-        let verticalItems = items.filter { $0.isVertical }.sorted {
-            if abs($0.box.midX - $1.box.midX) > 0.03 {
-                return $0.box.maxX > $1.box.maxX
-            }
-            return $0.box.maxY > $1.box.maxY
-        }
-        
-        let horizontalItems = items.filter { !$0.isVertical }.sorted {
-            if abs($0.quadCenterY - $1.quadCenterY) > 0.008 {
-                return $0.quadCenterY > $1.quadCenterY
-            }
-            return $0.box.minX < $1.box.minX
-        }
-        
-        // 模式 A：逐行模式（專為菜單／酒單設計，每行獨立成項，絕不黏團）
-        if mode == .lineByLine {
-            var blocks: [OCRBlock] = []
-            var counter = 1
-            for h in horizontalItems {
-                let needsOverlay = (h.sourceLang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(h.text)
-                blocks.append(OCRBlock(
-                    id: counter,
-                    originalText: h.text,
-                    translatedText: needsOverlay ? "" : h.text,
-                    boundingBox: h.box,
-                    sourceLang: h.sourceLang,
-                    needsOverlay: needsOverlay
-                ))
-                counter += 1
-            }
-            for v in verticalItems {
-                let needsOverlay = (v.sourceLang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(v.text)
-                blocks.append(OCRBlock(
-                    id: counter,
-                    originalText: v.text,
-                    translatedText: needsOverlay ? "" : v.text,
-                    boundingBox: v.box,
-                    sourceLang: v.sourceLang,
-                    needsOverlay: needsOverlay
-                ))
-                counter += 1
-            }
-            return blocks
-        }
-        
-        // 模式 B：段落模式（專為文章／解說牌設計，不設行數上限，確保整段文章完整不斷裂）
-        var mergedVertical: [(text: String, box: CGRect, lang: AppLanguage)] = []
-        for item in verticalItems {
-            if let lastIdx = mergedVertical.indices.last {
-                let prev = mergedVertical[lastIdx]
-                let horizontalGap = prev.box.minX - item.box.maxX
-                let yOverlap = min(prev.box.maxY, item.box.maxY) - max(prev.box.minY, item.box.minY)
-                let minH = min(prev.box.height, item.box.height)
-                if prev.lang == item.sourceLang &&
-                    horizontalGap < 0.03 && horizontalGap > -0.015 &&
-                    yOverlap > minH * 0.60 &&
-                    prev.text.count >= 5 && item.text.count >= 5 {
-                    mergedVertical[lastIdx] = (prev.text + item.text, prev.box.union(item.box), prev.lang)
-                    continue
-                }
-            }
-            mergedVertical.append((item.text, item.box, item.sourceLang))
-        }
-        
-        var clusters: [HorizontalCluster] = []
-        
-        for item in horizontalItems {
-            let isExplicitBullet = item.text.range(
-                of: #"^([0-9]{1,2}[\.\)\、]|[•・\-○●■□◆◇★☆①-⑳])\s*"#,
-                options: .regularExpression
-            ) != nil
-            let isSpaceNumberBullet = item.text.range(
-                of: #"^[0-9]{1,2}\s+[A-Za-z\p{Han}\p{Hangul}\p{Hiragana}\p{Katakana}]"#,
-                options: .regularExpression
-            ) != nil
-            let isNumeric = ScriptLanguageDetector.isPureNumberOrPrice(item.text)
-            
-            var bestClusterIdx: Int?
-            var bestScore = CGFloat.greatestFiniteMagnitude
-            
-            if !isExplicitBullet && !isNumeric {
-                for idx in clusters.indices {
-                    let c = clusters[idx]
-                    guard c.sourceLang == item.sourceLang else { continue }
-                    guard !ScriptLanguageDetector.isPureNumberOrPrice(c.text) else { continue }
-                    
-                    let trimmedPrev = c.text.trimmingCharacters(in: .whitespaces)
-                    let endsWithSentenceEnd = trimmedPrev.hasSuffix(".") ||
-                        trimmedPrev.hasSuffix("。") ||
-                        trimmedPrev.hasSuffix("!") ||
-                        trimmedPrev.hasSuffix("?") ||
-                        trimmedPrev.hasSuffix("！") ||
-                        trimmedPrev.hasSuffix("？")
-                    
-                    // 遇到新編號條列（例如 "9 乘坐..."）才另起新段
-                    if isSpaceNumberBullet && endsWithSentenceEnd { continue }
-                    
-                    // 大標題不與下方小字內文合併
-                    if c.lineCount == 1 && c.text.count <= 18 && item.trueLineHeight < c.lastTrueLineH * 0.72 {
-                        continue
-                    }
-                    
-                    let refH = max(c.lastTrueLineH, item.trueLineHeight)
-                    let leftAligned = abs(c.leftX - item.box.minX) < max(0.045, refH * 2.4)
-                    let overlapX = min(c.rightX, item.box.maxX) - max(c.leftX, item.box.minX)
-                    let minW = min(c.rightX - c.leftX, item.box.width)
-                    let strongOverlap = minW > 0 && (overlapX / minW) > 0.55
-                    let notShiftedRightCol = item.box.minX < c.leftX + max(0.075, (c.rightX - c.leftX) * 0.35)
-                    guard (leftAligned || strongOverlap) && notShiftedRightCol else { continue }
-                    
-                    let gap = leftAligned
-                        ? (c.lastBottomLeftY - item.topLeft.y)
-                        : (c.lastBottomMidY - item.topMidY)
-                    
-                    // 放寬連續文章的行距容忍度，確保整段多句文章不會中途被切開
-                    let maxAllowedGap = endsWithSentenceEnd ? (refH * 0.98) : (refH * 1.65)
-                    guard gap > -refH * 0.65 && gap < maxAllowedGap else { continue }
-                    
-                    let score = abs(gap)
-                    if score < bestScore {
-                        bestScore = score
-                        bestClusterIdx = idx
-                    }
-                }
-            }
-            
-            if let idx = bestClusterIdx {
-                let sep = Self.needsSpaceBetween(clusters[idx].text, item.text, lang: item.sourceLang) ? " " : ""
-                clusters[idx].text += sep + item.text
-                clusters[idx].unionBox = clusters[idx].unionBox.union(item.box)
-                clusters[idx].lastLineBox = item.box
-                clusters[idx].lastBottomLeftY = item.bottomLeft.y
-                clusters[idx].lastBottomMidY = item.bottomMidY
-                clusters[idx].lastTrueLineH = item.trueLineHeight
-                clusters[idx].leftX = min(clusters[idx].leftX, item.box.minX)
-                clusters[idx].rightX = max(clusters[idx].rightX, item.box.maxX)
-                clusters[idx].lineCount += 1
-            } else {
-                clusters.append(HorizontalCluster(
-                    text: item.text,
-                    unionBox: item.box,
-                    lastLineBox: item.box,
-                    lastBottomLeftY: item.bottomLeft.y,
-                    lastBottomMidY: item.bottomMidY,
-                    lastTrueLineH: item.trueLineHeight,
-                    leftX: item.box.minX,
-                    rightX: item.box.maxX,
-                    lineCount: 1,
-                    sourceLang: item.sourceLang
-                ))
-            }
-        }
-        
-        var blocks: [OCRBlock] = []
-        var counter = 1
-        
-        for c in clusters {
-            let needsOverlay = (c.sourceLang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(c.text)
-            blocks.append(OCRBlock(
-                id: counter,
-                originalText: c.text,
-                translatedText: needsOverlay ? "" : c.text,
-                boundingBox: c.unionBox,
-                sourceLang: c.sourceLang,
-                needsOverlay: needsOverlay
-            ))
-            counter += 1
-        }
-        
-        for v in mergedVertical {
-            let needsOverlay = (v.lang != targetLang) && !ScriptLanguageDetector.isPureNumberOrPrice(v.text)
-            blocks.append(OCRBlock(
-                id: counter,
-                originalText: v.text,
-                translatedText: needsOverlay ? "" : v.text,
-                boundingBox: v.box,
-                sourceLang: v.lang,
-                needsOverlay: needsOverlay
-            ))
-            counter += 1
-        }
-        
-        return blocks
-    }
-    
-    private static func needsSpaceBetween(_ a: String, _ b: String, lang: AppLanguage) -> Bool {
-        if lang == .ko || lang == .en { return true }
-        guard let lastChar = a.last, let firstChar = b.first else { return false }
-        return lastChar.isASCII && firstChar.isASCII
     }
 }
